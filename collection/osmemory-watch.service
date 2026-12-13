@@ -1,0 +1,13 @@
+[Unit]
+Description=OS Context Memory parameter collection
+
+[Service]
+Type=exec
+WorkingDirectory=%h/osmemory
+ExecStart=/usr/bin/python3 -B -m collection watch --continuous --source procfs --source cgroup --fast-every 300
+Restart=on-failure
+RestartSec=30s
+UMask=0077
+
+[Install]
+WantedBy=default.target
