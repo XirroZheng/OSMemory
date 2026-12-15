@@ -5,7 +5,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from collection import continuous, Options, schedule
+from collection import Options
+from recorder import continuous, schedule
 from memory import store as memory
 from snapshot import store as snapshots
 

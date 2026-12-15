@@ -35,13 +35,19 @@ def fd_mount_id(fd):
     return int(match[1])
 
 
-def find_cgroup(explicit, stack):
+def cgroup_mounts():
     mounts = {}
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         before, after = line.split(" - ", 1)
         if after.split()[0] == "cgroup2":
             mount_id, _, _, root, point, *_ = before.split()
             mounts[int(mount_id)] = (mount_path(root), mount_path(point))
+    return mounts
+
+
+def find_cgroup(explicit, stack, mounts=None):
+    if mounts is None:
+        mounts = cgroup_mounts()
     if explicit is None:
         membership = Path("/proc/self/cgroup").read_text().splitlines()
         own = next((Path(s[3:]) for s in membership if s.startswith("0::")), None)

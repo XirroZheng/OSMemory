@@ -6,14 +6,14 @@ import hashlib
 from pathlib import Path
 import shutil
 import signal
-import sqlite3
 import sys
 from threading import Event
 import time
 
+from collection import engine
 from memory import manager, store
-from . import engine, schedule
-from .cli import capture
+from . import schedule
+from .capture import capture
 
 
 def run(args):
@@ -69,9 +69,6 @@ def run(args):
             first = False
             return int(health[0] == "partial")
 
-        try:
-            schedule.watch(args, publish, clock=lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME),
-                           sleep=stopped.wait, stopped=stopped.is_set)
-        except sqlite3.Error as exc:
-            raise ValueError(f"continuous watch database error: {exc}") from exc
+        schedule.watch(args, publish, clock=lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME),
+                       sleep=stopped.wait, stopped=stopped.is_set)
         return 0

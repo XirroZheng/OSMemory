@@ -36,6 +36,7 @@ class ReadPlan:
         self.deadline = 0
         self.context = None
         self.frozen = {}
+        self.cgroup_scan = None
         self.files = {}
         self.tables = {}
         self.pressure = None
@@ -47,6 +48,7 @@ class ReadPlan:
         context = (observer["host_id"], observer["boot_id"])
         if context != self.context:
             self.frozen.clear()
+            self.cgroup_scan = None
         if context != self.context or (discovery == "periodic" and now >= self.deadline):
             self.files.clear()
             self.tables.clear()
@@ -62,6 +64,9 @@ class Round:
     def __init__(self, options, stack, plan=None):
         self.started_at = datetime.now(timezone.utc).isoformat()
         self.options = options
+        self.sources = options.read_sources
+        self.target_selectors = {}
+        self.target_issues = {}
         self.stack = stack
         self.observer = observer_identity(options.host_id)
         self.plan = plan if plan is not None else ReadPlan()
@@ -86,7 +91,7 @@ class Round:
     def enabled(self, reader):
         if self.options.discovery == "off" and reader in ("pcp", "node"):
             return False
-        return not self.options.sources or reader in self.options.sources
+        return not self.sources or reader in self.sources
 
     def matches(self, key):
         """Prefix filters apply to provider IDs, never to transport aliases."""
@@ -131,12 +136,16 @@ class Round:
         if alias in self.entries or self.aliases.setdefault(alias, key) != key:
             raise ValueError(f"ambiguous parameter alias: {alias}")
 
-    def add(self, key, src, scope, fetch, aliases=()):
+    def add(self, key, src, scope, fetch, aliases=(), *, instance_id=None):
         if not self.accepts(key, aliases):
             return
-        if key in self.entries or key in self.aliases:
+        # Scalars may have a distinct source per instance. A batch reader
+        # supplies all its own instances and must own the key exclusively.
+        existing_scope, readers = self.entries.setdefault(key, (scope, {}))
+        if (key in self.aliases or existing_scope != scope or instance_id in readers
+                or None in readers or (instance_id is None and readers)):
             raise ValueError(f"duplicate parameter: {key}")
-        self.entries[key] = (src, scope, fetch)
+        readers[instance_id] = (src, fetch)
         for name in aliases:
             self.alias(name, key)
 
@@ -150,17 +159,21 @@ class Round:
             except (OSError, ValueError) as exc:
                 message = str(exc)
                 return [(instance, None, stamp(), message if message.strip() else type(exc).__name__)]
-        self.add(key, src, instance["scope"], fetch, aliases)
+        self.add(key, src, instance["scope"], fetch, aliases, instance_id=instance["instance_id"])
 
     def selection(self):
         return sorted(self.entries.keys() | {self.aliases.get(k, k) for k in self.request})
 
     def describe(self):
         keys = set(self.selection())
-        params = {key: {"source": src, "scope": scope}
-                  for key, (src, scope, _) in self.entries.items() if key in keys}
+        params = {}
+        for key, (scope, readers) in self.entries.items():
+            sources = [src for src, _ in readers.values()]
+            params[key] = {"source": sources[0], "scope": scope}
+            if len(sources) > 1:
+                params[key]["sources"] = sources
         return {"parameters": params, "aliases": {a: k for a, k in self.aliases.items() if k in keys},
-                "missing": sorted(keys - params.keys()), "issues": self.issues}
+                "missing": sorted(keys - params.keys()), "issues": self.target_issues | self.issues}
 
     def sampling_selection(self, selected) -> model.Selection:
         opts = self.options
@@ -168,7 +181,7 @@ class Round:
         if names or opts.include_prefixes:
             # Expand scheduled prefixes to the actual request set for this tick.
             names.update(k for k in selected if self.matches(k))
-        selectors = {"cgroup": str(opts.cgroup) if opts.cgroup is not None else None,
+        selectors = {"cgroup": None, **self.target_selectors,
                      "device": opts.device, "data_path": str(opts.data_path),
                      "interface": opts.interface, "tid": opts.tid, "labels": dict(opts.labels),
                      "node_collectors": list(opts.node_collectors),
@@ -176,13 +189,18 @@ class Round:
                      "exclude_prefixes": list(opts.exclude_prefixes)}
         return model.Selection(mode="explicit" if names else "dynamic", requested_ids=sorted(names),
                                resolved_ids={k: self.aliases.get(k, k) for k in names},
-                               sources=sorted(set(opts.sources)), selectors=selectors,
+                               sources=sorted(set(self.sources)), selectors=selectors,
                                discovered_ids=[k for k in selected if k in self.entries])
+
+    def bind_key(self, key, instance):
+        # A skipped key can identify a target only when that target is unique.
+        if self.bindings.setdefault(key, instance) != instance:
+            self.bindings[key] = None
 
     def bind_requests(self, prefix, instance):
         for key in self.request:
             if key.startswith(prefix):
-                self.bindings[key] = instance
+                self.bind_key(key, instance)
 
     def missing(self, key):
         # Bind only within the provider that actually attempted this request.
@@ -200,13 +218,14 @@ class Round:
             if key not in self.entries:
                 skipped.append(self.missing(key))
                 continue
-            src, scope, fetch = self.entries[key]
-            samples = fetch()
-            if not samples:
+            scope, readers = self.entries[key]
+            before = len(rows)
+            for src, fetch in readers.values():
+                for instance, value, when, error in fetch():
+                    rows.append(model.observation(self.observer, key, instance, src, when, value, error))
+            if len(rows) == before:
                 skipped.append(model.Skipped(parameter_id=key, scope=scope, reason="no matching instance"))
-            for instance, value, when, error in samples:
-                rows.append(model.observation(self.observer, key, instance, src, when, value, error))
-        return model.context(self.observer, rows, skipped, self.issues,
+        return model.context(self.observer, rows, skipped, self.target_issues | self.issues,
                              selection=self.sampling_selection(selected), started_at=self.started_at,
                              finished_at=datetime.now(timezone.utc).isoformat())
 
@@ -226,7 +245,7 @@ def execute(options, *, describe=False, plan=None):
     with ExitStack() as stack:
         current = Round(options, stack, plan)
         try:
-            linux.discover(current)
+            linux.discover(current, describe=describe)
             external.discover(current, describe=describe)
             if describe:
                 return current.describe()

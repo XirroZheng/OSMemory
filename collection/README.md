@@ -1,18 +1,19 @@
-# Collection · 动态参数读取
+# Collection · 原始观测
 
-L2 负责确定本轮采哪些来源、目标和参数，按计划读取，返回带时间、实例、来源与状态的原始 Context。读取映射只保存在采样进程中。每轮重新绑定实例、读取原始值。L2 不补历史值，不判断参数的重要性、稳定性和经验有效期。快照发布、历史索引和检索由上层处理。
+L2 按调用方给出的范围发现名称、绑定目标、读取一次，并返回原始 `model.Context`。`prepare()` 在进程内复用名称和读取映射，只有调用返回的函数时才采样。每轮重新绑定目标、读取值和状态，结束时关闭文件描述符。
 
-## 长期运行
+计划、计时、后台运行与归档调用见 [Recorder](../recorder/README.md)。L2 不决定采样周期，不补历史值，不做负载分类、性能评价或诊断。
 
-从项目根目录使用 [long-term.toml](long-term.toml) 可以启动一份只读主机参数的采集计划。使用 TOML 配置需要 Python 3.11 及以上。下面的命令会持续写快照和 SQLite 索引，按 Ctrl+C 停止。
+## 默认读取范围
 
-```sh
-python3 -B -m collection watch --continuous --config collection/long-term.toml
-```
-
-示例只启用 procfs 和 sysctl，关闭目录发现。每 300 秒读取 8 个主机字段，每 1800 秒额外读 3 个配置值。每次启动采集进程再读取一次 `os.stat.btime`。首轮 12 项，常规轮 8 项，半小时边界 11 项。这个文件只定义用户选择的范围与周期，不向采集器注册参数。它不包含 cgroup、设备或外部提供方。
-
-5 分钟间隔适合长期趋势，可能漏掉两次采样之间的短暂变化。对配置变更时间有更高精度要求时，把对应 ID 放到更短的周期组。对只在启动时读取的项，后续快照只能从历史中查询上次证据。
+| 调用方式 | 范围 |
+| --- | --- |
+| `read`、`capture`、`watch --rounds N` 均未指定范围 | 所有默认可用来源和字段，原生 cgroup 只读采集进程所在组 |
+| 只指定 `--source cgroup` | 当前组可发现的原生字段 |
+| 只指定 `--cgroup` 或 `--active-cgroups` | 选中组的原生字段 |
+| `--id` 或 `--include-prefix` | 在允许的来源中按需选择，可再用 `--exclude-prefix` 排除 |
+| `watch --continuous` | 需要明确范围、配置文件或 `--all` |
+| [长期配置](long-term.toml) | 仅 12 个主机字段，按周期分组，不扫描 cgroup |
 
 ## 临时读取
 
@@ -27,14 +28,14 @@ python3 -B -m collection read --id os.meminfo.MemFree --id linux.vm.swappiness
 
 `discover`（也可用 `catalog`）输出本轮参数 ID、接口位置、作用域、名称映射和发现失败信息。为了枚举表头与可见的 Node 字段，发现过程可能读取数据，但只输出接口信息。PCP 目录包含没有可用实例的名称。默认读取略过没有样本的 PCP 项，proc、hotproc、acct、pmda 和 event 分支只按明确的 ID 请求。
 
-`read` 与 `capture --format jsonl` 逐行输出统一的读数，错误或跳过原因同时可从退出码和标准错误检查。需要持久化时使用 `collection capture` 或 `collection watch`，将当轮 Context 交给 [Snapshot](../snapshot/README.md)。
+`read` 与 `capture --format jsonl` 逐行输出统一的读数，错误或跳过原因同时可从退出码和标准错误检查。持久化由 [Recorder](../recorder/README.md) 调用 L3 完成。
 
 ## 来源和目标
 
 | --source | 发现方式 | 示例 ID |
 | --- | --- | --- |
 | sysctl | 递归枚举 /proc/sys 下可读的普通文件，网络接口名中的点编码为 %2E | linux.kernel.pid_max |
-| cgroup | 当前或 --cgroup 指定的 cgroup v2 目录文件 | linux.cgroup.cpu.max |
+| cgroup | 当前组、显式路径或活跃组对应的 cgroup v2 文件 | linux.cgroup.cpu.max |
 | sysfs | 选定磁盘的 queue 和 stat、选定网卡的属性和统计，以及本机 KSM 和 zswap 文件 | linux.block.scheduler |
 | procfs | meminfo、vmstat、snmp、snmp6、netstat、stat、pressure 的实际字段 | os.meminfo.MemAvailable |
 | syscall | 对当前或 --tid 指定的线程查询 getpriority | linux.process.nice |
@@ -42,7 +43,7 @@ python3 -B -m collection read --id os.meminfo.MemFree --id linux.vm.swappiness
 | pcp | 已安装的本地读取器通过 PMAPI 枚举名称与实例 | os.cgroup.memory.current |
 | node | 运行已安装的 Node 采集模块，展开名称和标签 | os.node.cpu_seconds_total |
 
-`--source` 和 `--id` 都可以重复。没有指定 ID 和包含前缀时发现所选来源下的默认可读参数。没有指定来源时使用可用的读取器。技术别名只影响读取路径，归档使用读数中的 `parameter_id`。例如同时请求 `linux.kernel.pid_max`、`pcp.kernel.all.pid_max`、`node_processes_max_processes` 时，若 sysctl 可用，会合并为一次原生读取。指定单一提供方会限制这一选择。读取器可以共享同一文件或同一批次，外部库内部仍可能访问相同内核文件。
+`--source` 和 `--id` 都可以重复。没有指定 ID 和包含前缀时发现所选来源下的默认可读参数。只指定 cgroup 目标时，默认来源收窄为原生 cgroup。技术别名只影响读取路径，归档使用读数中的 `parameter_id`。例如同时请求 `linux.kernel.pid_max`、`pcp.kernel.all.pid_max`、`node_processes_max_processes` 时，若 sysctl 可用，会合并为一次原生读取。指定单一提供方会限制这一选择。读取器可以共享同一文件或同一批次，外部库内部仍可能访问相同内核文件。
 
 `--device` 选整盘，`--data-path` 按文件系统定位磁盘。`--interface` 选网卡。这些选项只绑定相应的原生读取器。若只需要单个目标，请明确指定对应来源或 ID。`--label name=value` 只选择 PCP 和 Node 返回的标签实例。不同的 CPU、设备、cgroup 和命名空间保留各自身份。
 
@@ -54,6 +55,50 @@ sample = collection.prepare("linux.cgroup.cpu.max", "linux.cgroup.cpu.stat", ref
 first = sample()
 second = sample()
 ```
+
+## 多个 cgroup 与活跃组
+
+`--cgroup` 可重复，适合已知路径。指定多个目标时每个字段仍使用同一个参数 ID。每条记录保留自己的源文件、目标路径和实例 ID。以下命令要求两个目录实际存在。
+
+```sh
+python3 -B -m collection read --discovery off \
+  --cgroup /sys/fs/cgroup/system.slice/redis-server.service \
+  --cgroup /sys/fs/cgroup/system.slice/nginx.service \
+  --id linux.cgroup.cpu.stat --id linux.cgroup.memory.current
+```
+
+`--active-cgroups ROOT` 启用独立的目标扫描。它可以与 `--discovery off` 同时使用。下面只读两个字段，不写快照。
+
+```sh
+python3 -B -m collection read --discovery off \
+  --active-cgroups /sys/fs/cgroup/system.slice --cgroup-depth 1 \
+  --cgroup-match '*.service' --cgroup-limit 32 \
+  --id linux.cgroup.cpu.stat --id linux.cgroup.memory.current
+```
+
+本项目把“活跃”定义为本组直接有可见任务。通过 `cgroup.threads` 的首字节判断是否有可见线程，休眠线程也算。仅子组有任务的父组不因此入选。`cgroup.events` 中的 `populated` 会计入后代，见 [Linux cgroup v2 文档](https://docs.kernel.org/admin-guide/cgroup-v2.html#threads)。层级计数器可能包含子组，不能直接把父子组的数值相加。
+
+| 选项 | 含义 |
+| --- | --- |
+| `--cgroup-match` | 目录末级名称的通配模式，可重复，任一匹配即可。默认不限名称 |
+| `--cgroup-depth` | 扫描深度，根为 0，默认 4 |
+| `--cgroup-limit` | 自动入选组数上限，默认 32。显式指定的组始终列入请求 |
+| `--cgroup-refresh-every` | 刷新候选路径的间隔，默认 30 秒。0 表示每次请求 cgroup 字段时重新扫描 |
+
+每次扫描最多访问 1024 个目录。扫描截断或目标绑定失败会在 `issues` 留下原因。固定组与自动组按实例去重。每轮重新校验自动组，退出的组不再产生旧值。新组要等到下次扫描才可能出现，寿命短于扫描间隔的任务可能漏采。空匹配不会回退到当前进程所在组。多个目标中只有部分缺少明确请求的字段时，失败实例标为 `read_error`，其余实例照常读取。
+
+```python
+import collection
+
+sample = collection.prepare(
+    "linux.cgroup.cpu.stat", "linux.cgroup.memory.current",
+    discovery="off", active_cgroups="/sys/fs/cgroup/system.slice",
+    cgroup_match=["*.service"], cgroup_depth=1, cgroup_refresh_every=10,
+)
+context = sample()
+```
+
+Python 的 `cgroup` 接受单一路径，`cgroups` 接受路径序列。两者均可与 `active_cgroups` 合用。采集组反映操作系统资源使用情况，不直接提供请求吞吐量和响应延迟。
 
 ## 范围和发现
 
@@ -70,7 +115,7 @@ python3 -B -m collection read --discovery off --id linux.cgroup.cpu.max --id lin
 | `--discovery` | 行为 |
 | --- | --- |
 | `periodic`（默认） | 按需复用映射，默认每 300 秒在下一轮刷新。目录或表头变化可能更早生效。设置 `--refresh-every 0` 可每轮重建。 |
-| `once` | 在没有来源发现错误的首轮，按前缀固定匹配的 ID。重启进程或更换主机、启动实例后重新发现。名称固定期间仍读取新值、检查目标和标签，缺失 ID 记为 skipped。 |
+| `once` | 在没有来源发现错误的首轮，按前缀固定匹配的 ID。重启进程或更换主机、启动实例后重新发现。名称固定期间仍读取新值、检查目标和标签，所有实例都缺失的 ID 记为 skipped。 |
 | `off` | 必须给出明确 ID，仅使用 Linux 原生读取器，不扫描参数目录，不运行 PCP 或 Node。仍需定位目标，读取包含该字段的内核表或查询设备。 |
 
 Python 接口对应 `discovery`、`include_prefixes`、`exclude_prefixes` 和 `refresh_every`。例如 `collection.prepare(sources=["procfs"], include_prefixes=["os.meminfo."], discovery="once")` 每次调用都会重新读取 meminfo。
@@ -86,44 +131,5 @@ Python 接口对应 `discovery`、`include_prefixes`、`exclude_prefixes` 和 `r
 Python 接口返回整轮 `Context`，包括 `started_at` 和 `finished_at`。其中 `selection` 区分动态发现和显式请求，保留来源、筛选条件、原始 ID 到归档 ID 的映射及本轮发现的名称。动态发现结果为空时仍返回 `partial`，其 `records` 为空。
 
 扫描不跟随目录中的符号链接，不读取只写文件，跳过已知的触发式或含密钥的 sysctl 项。文件读取上限为 1 MiB，超限、权限不足或设备消失都会留下失败证据。使用普通用户运行，记录可能包含主机标识、网络路径和进程信息，归档应按实际用途限定读取范围。
-
-## 定时采集
-
-```sh
-python3 -B -m collection watch --rounds 3 --fast-every 5 --slow-every 30 \
-  --id linux.cgroup.cpu.max --id linux.cgroup.cpu.stat --slow-id linux.cgroup.cpu.max
-```
-
-命令行简洁模式保留快慢两档，默认分别为 30 秒和 300 秒。持续采集必须提供配置、来源、显式 ID、包含前缀或明确传入 `--all`。有界的 `--rounds` 保留原有行为。需要多种周期时使用 `--config`，以下配置展示按前缀发现的用法。
-
-```toml
-sources = ["procfs", "cgroup"]
-discovery = "periodic"
-refresh_every = 1800
-exclude_prefixes = ["os.meminfo.Huge"]
-
-[[group]]
-name = "memory"
-every = 300
-prefixes = ["os.meminfo."]
-
-[[group]]
-name = "cpu"
-every = 60
-ids = ["linux.cgroup.cpu.stat"]
-
-[[group]]
-name = "quota"
-every = 900
-ids = ["linux.cgroup.cpu.max"]
-```
-
-- `sources` 和至少一个周期组是必填项。组名唯一，每组用 `ids`、`prefixes` 或两者选取参数。跨组不可重复指定相同 ID 或相交前缀。建议使用归档 ID，避免不同别名指向同一参数。可用 `node_collectors` 限定 Node 采集组。
-- `every` 接受正数秒或 `"once"`。后者仅在本次运行首次未暂停的采集轮尝试一次。`discovery = "once"` 只固定名称，不改变采样次数。只有 `periodic` 接受 `refresh_every`。
-- `--config` 管理来源、范围和间隔。目标（例如 `--cgroup`）、归档目录和实验名仍由命令行指定。同一时刻到期的组共享一次读取和一份快照，未到期的参数不填值。耗时超过周期时跳过已错过的轮次，避免连续补采。
-- 快照的 `collection` 记录到期组、周期（`null` 表示只采一次）、错过的周期数和本轮耗时。`elapsed_us` 为实际耗时，`process_cpu_us` 和 `children_cpu_us` 为采集进程与已退出子进程的 CPU 耗时，单位均为微秒。计时范围仅覆盖 L2 读取及构造 Context，排除快照发布和建索引。
-- `watch --continuous` 默认保留至少 1024 MiB 可用空间，低于该阈值时暂停。服务文件是手动启用的示例，使用上面的长期配置。
-
-分组周期参考 [OpenTelemetry Host Metrics](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/receiver/hostmetricsreceiver/README.md#different-frequencies)，单次采集参考 [PCP pmlogger](https://man7.org/linux/man-pages/man1/pmlogger.1.html#EXAMPLES)，采集前筛选和计时参考 [Node Exporter](https://github.com/prometheus/node_exporter/blob/master/collector/collector.go#L98-L165)。
 
 可选读取器在 `providers/_runtime`。没有安装时，Linux 文件和系统调用仍可独立使用。新 Ubuntu 环境可按需运行 `python3 collection/providers/setup_local.py` 构建可选读取器。

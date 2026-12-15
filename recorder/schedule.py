@@ -7,7 +7,7 @@ from threading import TIMEOUT_MAX
 import time
 from uuid import uuid4
 
-from .engine import DEFAULT_REFRESH, ReadPlan
+from collection.engine import DEFAULT_REFRESH, ReadPlan
 
 
 def cadence_groups(ids, fast_ids=(), slow_ids=()):
@@ -44,12 +44,25 @@ def load_groups(args):
 
     with args.config.open("rb") as stream:
         data = tomllib.load(stream)
-    extra = data.keys() - {"sources", "discovery", "refresh_every", "node_collectors", "exclude_prefixes", "group"}
+    extra = data.keys() - {"sources", "discovery", "refresh_every", "node_collectors", "exclude_prefixes",
+                           "group", "cgroup"}
     if extra:
         raise ValueError(f"unknown sampling settings: {sorted(extra)}")
     sources = strings(data, "sources")
     if not sources or not isinstance(data.get("group"), list) or not data["group"]:
         raise ValueError("sampling config requires sources and at least one [[group]]")
+    if "cgroup" in data:
+        cfg = data["cgroup"]
+        if not isinstance(cfg, dict) or cfg.keys() - {"paths", "active_root", "match", "depth", "limit", "refresh_every"}:
+            raise ValueError("invalid [cgroup] settings")
+        if args.cgroups or args.active_cgroups:
+            raise ValueError("choose cgroup targets either in TOML or on the command line")
+        paths = strings(cfg, "paths")
+        if not paths and not cfg.get("active_root"):
+            raise ValueError("[cgroup] requires paths or active_root")
+        args.options = replace(args.options, cgroups=paths, active_cgroups=cfg.get("active_root"),
+                               cgroup_match=strings(cfg, "match"), cgroup_depth=cfg.get("depth"),
+                               cgroup_limit=cfg.get("limit"), cgroup_refresh_every=cfg.get("refresh_every"))
     groups = []
     names, ids, prefixes = set(), set(), set()
     for item in data["group"]:
@@ -87,11 +100,11 @@ def configure(args):
             raise ValueError("--config owns selection and timing; only pass target and storage options")
         args.groups = load_groups(args)
     else:
-        scoped = args.ids or args.sources or args.include_prefix
+        scoped = args.ids or args.sources or args.include_prefix or args.cgroups or args.active_cgroups
         if args.all and scoped:
             raise ValueError("--all conflicts with a sampling scope")
         if args.continuous and not (scoped or args.all):
-            raise ValueError("continuous watch requires --config, --source, --id, --include-prefix or --all")
+            raise ValueError("continuous watch requires a scope (--config, --source, --id, --include-prefix, --cgroup, --active-cgroups) or --all")
         if args.include_prefix and args.slow_id:
             raise ValueError("use --config to schedule prefixes and slow IDs together")
         periods = {"fast": 30 if args.fast_every is None else args.fast_every,

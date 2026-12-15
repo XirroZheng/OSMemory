@@ -9,7 +9,7 @@ import subprocess
 
 import model
 from . import local, aliases
-from .. import targets
+from .. import cgroups, targets
 
 SYSCTL = Path("/proc/sys")
 KSM = Path("/sys/kernel/mm/ksm")
@@ -128,11 +128,11 @@ def files(r, root, prefix, reader, instance, *, directory=None, display=None, ke
         return
     recursive = reader == "sysctl"
     # A restricted directory walk must never hide names from another cadence.
-    slot = (prefix, r.prefixes if scan else ())
+    slot = (prefix, r.prefixes if scan else (), directory.identity if reader == "cgroup" else None)
     try:
         net = namespace() if recursive else None
         for key in keys:
-            r.bindings[key] = net if recursive and key.startswith("linux.net.") else instance
+            r.bind_key(key, net if recursive and key.startswith("linux.net.") else instance)
         # Pinned directory FDs are valid for this round only. Retain relative names.
         identity = (display or root, instance["instance_id"], signature(root), net and net["instance_id"])
         mapping = r.plan.files.get(slot)
@@ -190,11 +190,35 @@ def ring_fields(name):
     return {k: v for k, v in result[0].items() if k != "ifname" and v is not None}
 
 
-def device_files(r):
+def cgroup_files(r, describe):
+    groups = cgroups.select(r)
+    live = {cg.identity for cg in groups}
+    for slot in list(r.plan.files):
+        if slot[0] == "linux.cgroup." and slot[2] not in live:
+            del r.plan.files[slot]
+    keys = {k for k in r.request if k.startswith("linux.cgroup.")}
+    for cg in groups:
+        files(r, cg.pinned, "linux.cgroup.", "cgroup", bound("cgroup", cg),
+              directory=cg, display=cg.path, keys=keys)
+    if describe or len(groups) < 2:
+        return
+    # A skipped ID applies to the entire round. Report a missing field on
+    # one bound instance independently of successful reads from its peers.
+    for key in keys & r.entries.keys():
+        _, readers = r.entries[key]
+        for cg in groups:
+            if cg.identity not in readers:
+                source = model.source("cgroup", cg.path / key.removeprefix("linux.cgroup."))
+                r.scalar(key, source, bound("cgroup", cg), unavailable, (cg,))
+
+
+def unavailable():
+    raise ValueError("requested cgroup file unavailable on this target")
+
+
+def device_files(r, describe):
     if r.enabled("cgroup") and r.wants("linux.cgroup."):
-        cg = r.bind("cgroup", targets.find_cgroup, Path(r.options.cgroup) if r.options.cgroup else None)
-        if cg:
-            files(r, cg.pinned, "linux.cgroup.", "cgroup", bound("cgroup", cg), directory=cg, display=cg.path)
+        cgroup_files(r, describe)
     if r.enabled("sysfs") and r.wants("linux.block."):
         disk = r.bind("block_device", targets.find_disk, r.options.device, Path(r.options.data_path))
         if disk:
@@ -306,7 +330,7 @@ def tables(r):
         r.plan.tables[group] = routes
 
 
-def discover(r):
+def discover(r, *, describe=False):
     if r.options.labels:
         return
     system = model.instance("system", "system")
@@ -322,6 +346,6 @@ def discover(r):
             keys = {key for key in candidates if key.startswith(prefix)}
             if (r.scans(prefix) or keys) and root.is_dir():
                 files(r, root, prefix, "sysfs", system, keys=keys)
-    device_files(r)
+    device_files(r, describe)
     if r.enabled("procfs"):
         tables(r)
