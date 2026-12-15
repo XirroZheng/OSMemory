@@ -35,16 +35,19 @@ class ReadPlan:
         self.refresh_every = refresh_every
         self.deadline = 0
         self.context = None
+        self.frozen = {}
         self.files = {}
         self.tables = {}
         self.pressure = None
         self.pcp = None
         self.node_groups = {}
 
-    def begin(self, observer):
+    def begin(self, observer, discovery):
         now = time.monotonic()
         context = (observer["host_id"], observer["boot_id"])
-        if now >= self.deadline or context != self.context:
+        if context != self.context:
+            self.frozen.clear()
+        if context != self.context or (discovery == "periodic" and now >= self.deadline):
             self.files.clear()
             self.tables.clear()
             self.pressure = None
@@ -62,8 +65,18 @@ class Round:
         self.stack = stack
         self.observer = observer_identity(options.host_id)
         self.plan = plan if plan is not None else ReadPlan()
-        self.plan.begin(self.observer)
-        self.request = set(options.ids)
+        self.plan.begin(self.observer, options.discovery)
+        self.explicit = set(options.ids)
+        self.request = self.explicit.copy()
+        # An empty string selects all names. An empty tuple selects none.
+        prefixes = tuple(options.include_prefixes) or (() if options.ids else ("",))
+        self.excluded = tuple(options.exclude_prefixes)
+        prefixes = tuple(p for p in prefixes if not p.startswith(self.excluded))
+        self.prefixes = prefixes
+        if options.discovery == "once":
+            self.prefixes = tuple(p for p in prefixes if p not in self.plan.frozen)
+            for prefix in prefixes:
+                self.request.update(self.plan.frozen.get(prefix, ()))
         self.entries = {}
         self.aliases = {}
         self.issues = {}
@@ -71,10 +84,27 @@ class Round:
         self.cache = {}
 
     def enabled(self, reader):
+        if self.options.discovery == "off" and reader in ("pcp", "node"):
+            return False
         return not self.options.sources or reader in self.options.sources
 
-    def wants(self, *prefixes):
-        return not self.request or any(k.startswith(prefixes) for k in self.request - self.aliases.keys())
+    def matches(self, key):
+        """Prefix filters apply to provider IDs, never to transport aliases."""
+        return key.startswith(self.prefixes) and not key.startswith(self.excluded)
+
+    def accepts(self, key, aliases=()):
+        if key.startswith(self.excluded):
+            return False
+        return key.startswith(self.prefixes) or key in self.request or not self.explicit.isdisjoint(aliases)
+
+    def scans(self, prefix, *, skip=()):
+        return (not prefix.startswith(self.excluded)
+                and any((p.startswith(prefix) or prefix.startswith(p)) and not p.startswith(skip)
+                        for p in self.prefixes))
+
+    def wants(self, prefix, *aliases):
+        return (self.scans(prefix) or any(k.startswith(prefix) for k in self.request)
+                or any(k.startswith(aliases) for k in self.explicit - self.aliases.keys()))
 
     def once(self, address, fetch):
         # Cache successes and failures. Fields from one file or batch share a timestamp.
@@ -96,12 +126,14 @@ class Round:
             return None
 
     def alias(self, alias, key):
-        if alias == key:
+        if alias == key or (alias in self.request and alias not in self.explicit):
             return
         if alias in self.entries or self.aliases.setdefault(alias, key) != key:
             raise ValueError(f"ambiguous parameter alias: {alias}")
 
     def add(self, key, src, scope, fetch, aliases=()):
+        if not self.accepts(key, aliases):
+            return
         if key in self.entries or key in self.aliases:
             raise ValueError(f"duplicate parameter: {key}")
         self.entries[key] = (src, scope, fetch)
@@ -121,8 +153,7 @@ class Round:
         self.add(key, src, instance["scope"], fetch, aliases)
 
     def selection(self):
-        keys = {self.aliases.get(k, k) for k in self.request} if self.request else set(self.entries)
-        return sorted(keys)
+        return sorted(self.entries.keys() | {self.aliases.get(k, k) for k in self.request})
 
     def describe(self):
         keys = set(self.selection())
@@ -133,12 +164,17 @@ class Round:
 
     def sampling_selection(self, selected) -> model.Selection:
         opts = self.options
-        names = sorted(self.request)
+        names = set(self.request)
+        if names or opts.include_prefixes:
+            # Expand scheduled prefixes to the actual request set for this tick.
+            names.update(k for k in selected if self.matches(k))
         selectors = {"cgroup": str(opts.cgroup) if opts.cgroup is not None else None,
                      "device": opts.device, "data_path": str(opts.data_path),
                      "interface": opts.interface, "tid": opts.tid, "labels": dict(opts.labels),
-                     "node_collectors": list(opts.node_collectors)}
-        return model.Selection(mode="explicit" if names else "dynamic", requested_ids=names,
+                     "node_collectors": list(opts.node_collectors),
+                     "discovery": opts.discovery, "include_prefixes": list(opts.include_prefixes),
+                     "exclude_prefixes": list(opts.exclude_prefixes)}
+        return model.Selection(mode="explicit" if names else "dynamic", requested_ids=sorted(names),
                                resolved_ids={k: self.aliases.get(k, k) for k in names},
                                sources=sorted(set(opts.sources)), selectors=selectors,
                                discovered_ids=[k for k in selected if k in self.entries])
@@ -192,7 +228,15 @@ def execute(options, *, describe=False, plan=None):
         try:
             linux.discover(current)
             external.discover(current, describe=describe)
-            return current.describe() if describe else current.collect()
+            if describe:
+                return current.describe()
+            context = current.collect()
+            if options.discovery == "once" and not current.issues:
+                # Freeze names independently so a slow group never leaks into a fast tick.
+                # The next round still binds targets and reads live values and labels.
+                for prefix in current.prefixes:
+                    current.plan.frozen[prefix] = tuple(k for k in current.entries if k.startswith(prefix))
+            return context
         finally:
             # Per-round readers close over their round. Release them and any batch data now.
             current.entries.clear()

@@ -47,7 +47,7 @@ def run(args):
                     print(f"watch paused: less than {reserve} MiB free", file=sys.stderr, flush=True)
                 omitted.update(collection_info["due_groups"])
                 omitted.update(collection_info["missed_ticks"])
-                return 1
+                return None  # No capture attempted. Keep startup groups pending.
             if first:
                 # Recover any file published just before a previous process exited.
                 store.sync(database, archive)

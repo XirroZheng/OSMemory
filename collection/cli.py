@@ -2,8 +2,10 @@
 import argparse
 import json
 from pathlib import Path
+import resource
 import sqlite3
 import sys
+import time
 
 from . import Options, SOURCES, engine
 
@@ -11,6 +13,9 @@ from . import Options, SOURCES, engine
 def select(parser):
     parser.add_argument("--id", dest="ids", action="append", default=[], help="parameter ID, repeatable")
     parser.add_argument("--source", dest="sources", action="append", default=[], choices=SOURCES)
+    parser.add_argument("--discovery", choices=("periodic", "once", "off"))
+    parser.add_argument("--include-prefix", action="append", default=[], help="discover IDs under this prefix")
+    parser.add_argument("--exclude-prefix", action="append", default=[], help="omit matching discovered IDs")
     parser.add_argument("--host-id")
     parser.add_argument("--cgroup", type=Path)
     parser.add_argument("--tid", type=int)
@@ -31,16 +36,28 @@ def options(args):
         labels[field] = value
     return Options(ids=tuple(args.ids), sources=tuple(args.sources), host_id=args.host_id,
                    cgroup=args.cgroup, device=args.device, data_path=args.data_path, interface=args.interface,
-                   tid=args.tid, labels=labels, node_collectors=tuple(args.node_collector))
+                   tid=args.tid, labels=labels, node_collectors=tuple(args.node_collector),
+                   discovery=args.discovery or "periodic", include_prefixes=tuple(args.include_prefix),
+                   exclude_prefixes=tuple(args.exclude_prefix))
+
+
+def child_cpu_us():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return round((usage.ru_utime + usage.ru_stime) * 1e6)
 
 
 def capture(args, *, database=None, collection_info=None):
     """One scheduled or manual round. Only this caller knows about CLI options and read plans."""
     if not args.experiment.strip():
         raise ValueError("experiment ID must be nonempty")
-    context = engine.execute(args.options, plan=getattr(args, "plan", None))
     if collection_info is None:
         collection_info = {"trigger": args.trigger, "event_ref": args.event_ref}
+    # Account for sampling only. Snapshot publication and indexing are separate work.
+    children, cpu, start = child_cpu_us(), time.process_time_ns(), time.perf_counter_ns()
+    context = engine.execute(args.options, plan=getattr(args, "plan", None))
+    collection_info["elapsed_us"] = (time.perf_counter_ns() - start) // 1000
+    collection_info["process_cpu_us"] = (time.process_time_ns() - cpu) // 1000
+    collection_info["children_cpu_us"] = child_cpu_us() - children
     metadata = dict(experiment=args.experiment, collection_info=collection_info)
     if database is None:
         from snapshot.store import save
@@ -78,9 +95,11 @@ def main(argv=None):
     mode = timed.add_mutually_exclusive_group(required=True)
     mode.add_argument("--rounds", type=int)
     mode.add_argument("--continuous", action="store_true")
-    timed.add_argument("--fast-every", type=float, default=30)
-    timed.add_argument("--slow-every", type=float, default=300)
-    timed.add_argument("--refresh-every", type=float, default=engine.DEFAULT_REFRESH,
+    timed.add_argument("--config", type=Path, help="TOML sampling groups, sources and discovery policy")
+    timed.add_argument("--all", action="store_true", help="explicitly allow unscoped sampling")
+    timed.add_argument("--fast-every", type=float, help="default period in seconds (30)")
+    timed.add_argument("--slow-every", type=float, help="slow period in seconds (300)")
+    timed.add_argument("--refresh-every", type=float,
                        help="refresh discovery metadata every N seconds (0 = every round)")
     timed.add_argument("--min-free-mib", type=int)
     timed.add_argument("--fast-id", action="append", default=[])
@@ -93,12 +112,13 @@ def main(argv=None):
             print(json.dumps(result, sort_keys=True, indent=2))
             return int(bool(result["missing"] or result["issues"]))
         if args.command == "watch":
+            from .schedule import configure, watch
+            configure(args)
             if args.continuous:
                 from .continuous import run
                 return run(args)
             if args.min_free_mib is not None:
                 parser.error("--min-free-mib requires --continuous")
-            from .schedule import watch
             return watch(args, save_and_report)
         if args.command == "capture" and args.format == "snapshot":
             return save_and_report(args)

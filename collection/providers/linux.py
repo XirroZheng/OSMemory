@@ -38,7 +38,7 @@ def readable(info):
     return stat.S_ISREG(info.st_mode) and bool(info.st_mode & 0o444)
 
 
-def names(path, recursive=False, directories=None):
+def names(path, recursive=False, directories=None, descend=None):
     if directories is not None:
         directories[path] = signature(path)
     with os.scandir(path) as entries:
@@ -46,7 +46,8 @@ def names(path, recursive=False, directories=None):
             item = Path(entry.path)
             try:
                 if recursive and entry.is_dir(follow_symlinks=False):
-                    yield from names(item, True, directories)
+                    if descend is None or descend(item):
+                        yield from names(item, True, directories, descend)
                 elif readable(entry.stat(follow_symlinks=False)):
                     yield item
             except FileNotFoundError:
@@ -119,35 +120,41 @@ def read_file(r, path, slot):
         raise
 
 
-def files(r, root, prefix, reader, instance, *, directory=None, display=None, keys=None):
-    if keys is None and r.request:
+def files(r, root, prefix, reader, instance, *, directory=None, display=None, keys=None, skip=()):
+    if keys is None:
         keys = {k for k in r.request if k.startswith(prefix)}
-    if keys is not None and not keys:
+    scan = r.scans(prefix, skip=skip)
+    if not scan and not keys:
         return
     recursive = reader == "sysctl"
-    slot = (prefix, keys is None)
+    # A restricted directory walk must never hide names from another cadence.
+    slot = (prefix, r.prefixes if scan else ())
     try:
         net = namespace() if recursive else None
-        for key in keys or ():
+        for key in keys:
             r.bindings[key] = net if recursive and key.startswith("linux.net.") else instance
         # Pinned directory FDs are valid for this round only. Retain relative names.
         identity = (display or root, instance["instance_id"], signature(root), net and net["instance_id"])
         mapping = r.plan.files.get(slot)
         if mapping is None or not mapping.current(identity):
             mapping = FileMap(identity)
-            if keys is None:
-                for path in names(root, recursive, mapping.directories if recursive else None):
+            if scan:
+                def descend(path):
+                    return r.scans(prefix + suffix(path.relative_to(root), True) + ".")
+
+                for path in names(root, recursive, mapping.directories if recursive else None, descend):
                     rel = path.relative_to(root)
                     mapping.add(prefix + suffix(rel, recursive), rel, reader)
             r.plan.files[slot] = mapping
-        if keys is not None:
-            for key in keys - mapping.entries.keys():
-                rel = direct(root, key[len(prefix):], recursive, mapping.directories)
-                if rel is not None:
-                    mapping.add(key, rel, reader)
-        selected = mapping.entries if keys is None else keys & mapping.entries.keys()
+        for key in keys - mapping.entries.keys():
+            rel = direct(root, key[len(prefix):], recursive, mapping.directories)
+            if rel is not None:
+                mapping.add(key, rel, reader)
+        selected = mapping.entries if scan else keys & mapping.entries.keys()
         for key in selected:
             rel, alternate = mapping.entries[key]
+            if key not in keys and not r.matches(key):
+                continue
             bound = net if recursive and rel.parts[0] == "net" else instance
             r.scalar(key, model.source(reader, (display or root) / rel), bound,
                      lambda p=root / rel: read_file(r, p, slot),
@@ -249,7 +256,15 @@ def tables(r):
     paths = dict(local.TABLES, stat="/proc/stat")
     pressure = Path("/proc/pressure")
     r.bind_requests("os.pressure.", model.instance("system", "system"))
-    if r.wants("os.pressure.", *aliases.TABLE_PREFIXES["pressure"]) and pressure.is_dir():
+    if not r.scans("os.pressure."):
+        # Exact IDs need no pressure directory walk, including provider aliases.
+        for key in r.request:
+            for prefix in ("os.pressure.", *aliases.TABLE_PREFIXES["pressure"]):
+                if key.startswith(prefix):
+                    name = key[len(prefix):].split("_" if prefix.endswith("_") else ".", 1)[0]
+                    if name.isascii() and name.isalnum():
+                        paths["pressure." + name] = str(pressure / name)
+    elif pressure.is_dir():
         try:
             stamp = signature(pressure)
             if r.plan.pressure is None or r.plan.pressure[0] != stamp:
@@ -284,7 +299,7 @@ def tables(r):
                 route = prefix + slug, tuple(aliases.table_aliases(group, field, unit))
             routes[field, unit] = route
             key, alternate = route
-            if r.request and key not in r.request and r.request.isdisjoint(alternate):
+            if not r.accepts(key, alternate):
                 continue
             r.scalar(key, model.source("procfs", path, field, unit), instance,
                      lambda v=value, t=when: (v, t), aliases=alternate)
@@ -295,16 +310,17 @@ def discover(r):
     if r.options.labels:
         return
     system = model.instance("system", "system")
-    candidates = {key for name in r.request if (key := aliases.file_id(name))}
+    candidates = {key for name in r.explicit if (key := aliases.file_id(name))}
+    candidates.update(k for k in r.request if k.startswith("linux."))
     if r.enabled("sysctl"):
         other = ("linux.block.", "linux.cgroup.", "linux.process.", "linux.netdev.",
                  "linux.ethtool.", "linux.ksm.", "linux.zswap.")
-        keys = {key for key in candidates if not key.startswith(other)} if r.request else None
-        files(r, SYSCTL, "linux.", "sysctl", system, keys=keys)
+        keys = {key for key in candidates if not key.startswith(other)}
+        files(r, SYSCTL, "linux.", "sysctl", system, keys=keys, skip=other)
     if r.enabled("sysfs"):
         for root, prefix in ((KSM, "linux.ksm."), (ZSWAP, "linux.zswap.")):
-            keys = {key for key in candidates if key.startswith(prefix)} if r.request else None
-            if (not r.request or keys) and root.is_dir():
+            keys = {key for key in candidates if key.startswith(prefix)}
+            if (r.scans(prefix) or keys) and root.is_dir():
                 files(r, root, prefix, "sysfs", system, keys=keys)
     device_files(r)
     if r.enabled("procfs"):

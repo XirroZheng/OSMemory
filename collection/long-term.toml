@@ -1,0 +1,22 @@
+# Example host-only scope. All periods are seconds unless marked "once".
+sources = ["procfs", "sysctl"]
+discovery = "off"
+
+[[group]]
+name = "host"
+every = 300
+ids = [
+  "os.stat.cpu", "os.stat.procs_running", "os.stat.procs_blocked",
+  "os.meminfo.MemAvailable", "os.meminfo.Dirty",
+  "os.vmstat.pgmajfault", "os.vmstat.pswpin", "os.vmstat.pswpout",
+]
+
+[[group]]
+name = "limits"
+every = 1800
+ids = ["linux.vm.swappiness", "linux.vm.dirty_ratio", "linux.vm.dirty_background_ratio"]
+
+[[group]]
+name = "startup"
+every = "once"
+ids = ["os.stat.btime"]

@@ -24,8 +24,8 @@ def identity(reader, domain, labels, netns=None):
     return model.instance(reader, hashlib.sha256(data.encode()).hexdigest(), locator)
 
 
-def register(r, key, alias, reader, name, group, domain, item, when, unit=None):
-    if key in r.aliases or alias in r.aliases:
+def register(r, key, aliases, reader, name, group, domain, item, when, unit=None):
+    if key in r.aliases or not r.aliases.keys().isdisjoint(aliases):
         return
     netns = Path("/proc/self/ns/net").stat().st_ino if group in NETWORK else None
 
@@ -41,7 +41,7 @@ def register(r, key, alias, reader, name, group, domain, item, when, unit=None):
             result.append((instance, value, when, error))
         return result
 
-    r.add(key, model.source(reader, name, unit=unit), reader, fetch, [alias])
+    r.add(key, model.source(reader, name, unit=unit), reader, fetch, aliases)
 
 
 def pcp(r, describe):
@@ -54,61 +54,56 @@ def pcp(r, describe):
         alias, key = "pcp." + name, "os." + name
         if alias in r.aliases or key in r.aliases:
             continue
-        candidates = {key, alias}
+        aliases = [alias]
         if name in SCALAR_PAIRS:
             unit, family = SCALAR_PAIRS[name]
             if spec["indom"] == "PM_INDOM_NULL" and spec.get("unit", "") == unit:
-                candidates.update((family, "os.node." + family[5:]))
-        if r.request and not (candidates & r.request):
+                aliases.extend((family, "os.node." + family[5:]))
+        explicit = key in r.request or not r.explicit.isdisjoint(aliases)
+        if not r.accepts(key, aliases):
             continue
-        if name.partition(".")[0] in EXPLICIT and not (r.request or describe):
+        if name.partition(".")[0] in EXPLICIT and not (explicit or describe):
             continue
-        wanted[name] = spec
+        wanted[name] = spec, aliases, explicit
     if not wanted:
         return
     if describe:
         result, when = {}, {}
     else:
         result, when = r.once("pcp batch", lambda: local.pcp(list(wanted)))
-    for name, spec in wanted.items():
+    for name, (spec, aliases, explicit) in wanted.items():
         key = "os." + name
         item = result.get(name, {})
-        if not (describe or r.request) and not item.get("samples"):
+        if not (describe or explicit) and not item.get("samples"):
             continue
-        register(r, key, "pcp." + name, "pcp", name, name.partition(".")[0],
+        register(r, key, aliases, "pcp", name, name.partition(".")[0],
                  spec["indom"], item, when, spec.get("unit"))
-        if name in SCALAR_PAIRS and spec["indom"] == "PM_INDOM_NULL":
-            unit, family = SCALAR_PAIRS[name]
-            if spec.get("unit", "") == unit:
-                r.alias(family, key)
-                r.alias("os.node." + family[5:], key)
 
 
 def node(r):
     routes = r.plan.node_groups
     pending = {k for k in r.request - r.entries.keys() - r.aliases.keys()
                if k.startswith(("node_", "os.node."))}
-    if pending and pending <= routes.keys():
-        groups = {routes[k] for k in pending}
-    else:
-        groups = set(local.NODE_GROUPS)
-    groups.update(r.options.node_collectors)
+    groups = set(r.options.node_collectors or local.NODE_GROUPS)
+    if not r.scans("os.node.") and pending <= routes.keys():
+        groups.intersection_update(routes[k] for k in pending)
     (families, errors), when = r.once("node batch", lambda: local.node(groups))
     # Drop stale routes for refreshed groups. Never cache instance labels or values.
-    for key in list(routes):
-        if routes[key] in groups:
-            del routes[key]
+    if r.options.discovery != "once":
+        for key in list(routes):
+            if routes[key] in groups:
+                del routes[key]
     for name, item in families.items():
         group = item["group"]
         key = "os.node." + name.removeprefix("node_")
         routes[name] = routes[key] = group
         if name in r.aliases or key in r.aliases:
             continue
-        if r.request and not ({key, name} & r.request):
+        if not r.accepts(key, [name]):
             continue
         if group in errors:
             r.issues["node." + group] = errors[group]
-        register(r, key, name, "node", name, group, group, item, when)
+        register(r, key, [name], "node", name, group, group, item, when)
     for group in r.options.node_collectors:
         if group in errors:
             r.issues["node." + group] = errors[group]
@@ -119,14 +114,15 @@ def discover(r, *, describe):
         if not r.enabled(reader):
             continue
         remaining = r.request - r.entries.keys() - r.aliases.keys()
-        if r.request:
-            if reader == "node" and not any(k.startswith(("os.node.", "node_")) for k in remaining):
+        if reader == "node":
+            if not r.scans("os.node.") and not any(k.startswith(("os.node.", "node_")) for k in remaining):
                 continue
-            if reader == "pcp":
-                pairs = {alias for _, family in SCALAR_PAIRS.values() for alias in (family, "os.node." + family[5:])}
-                if not (pairs & remaining or any(k.startswith(("os.", "pcp.")) and
-                                                 not k.startswith("os.node.") for k in remaining)):
-                    continue
+        else:
+            scan = r.scans("os.", skip=("os.node.",))
+            pairs = {alias for _, family in SCALAR_PAIRS.values() for alias in (family, "os.node." + family[5:])}
+            requested = any(k.startswith(("os.", "pcp.")) and not k.startswith("os.node.") for k in remaining)
+            if not (scan or requested or pairs & remaining & r.explicit):
+                continue
         if not (local.RUNTIME / binary).exists():
             if reader in r.options.sources:
                 r.issues[reader] = "local reader is not installed"
@@ -136,6 +132,6 @@ def discover(r, *, describe):
         except (OSError, ValueError) as exc:
             if reader == "pcp":
                 r.plan.pcp = None
-            else:
+            elif r.options.discovery != "once":
                 r.plan.node_groups.clear()
             r.issues[reader] = str(exc)
