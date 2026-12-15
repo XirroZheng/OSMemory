@@ -1,6 +1,5 @@
 """Validation and time bounds for a single trusted host binding."""
 from contextlib import contextmanager
-import sqlite3
 
 import model
 from .output import Rejected
@@ -20,7 +19,7 @@ def archive_read():
     """Keep storage failures separate from request validation and successful empty results."""
     try:
         yield
-    except sqlite3.Error:
+    except FileNotFoundError:
         raise Rejected("index_unavailable") from None
     except ValueError as exc:
         message = str(exc)
@@ -28,8 +27,6 @@ def archive_read():
             raise Rejected("unavailable") from None
         if message.startswith("history changed"):
             raise Rejected("history_changed") from None
-        if message.startswith("expected a current OS-Mem index"):
-            raise Rejected("index_unavailable") from None
         if message.startswith("since must be earlier"):
             raise Rejected("invalid_request") from None
         raise Rejected("evidence_invalid") from None

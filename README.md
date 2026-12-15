@@ -15,15 +15,15 @@
 `model/` 只定义数据结构、参数实例身份和一致性规则。它只依赖 Python 标准库，不执行采集、调度、归档、检索或推理。
 
 - L2 的 `collection.read()` 和 `collection.prepare()` 返回一轮 `model.Context`，其中包含观察者、采样起止时间、选择范围、原始读数、跳过记录和来源问题。
-- L3 的 `snapshot.save(context)` 发布这一轮，`snapshot.load_context(path)` 离线还原清单和同一份 Context。Snapshot 管理目录、文件、校验和物理删除。
-- L3 的 `memory` 负责跨轮的 SQLite 索引、版本、历史查询和保留策略。原始观测只存于 Snapshot。Memory 通过 Snapshot 定位读取原文，SQLite 索引可从快照重建。
-- [recorder](recorder/README.md) 是五层之外的命令行程序。它读取采样计划、安排到期的请求、计时并调用 L3 归档。L2 只响应当前请求。归档与索引比较都用 `model.observation_key()` 对齐参数、主机、启动、作用域和实例。
+- L3 的 `snapshot` 将完整一轮作为独立压缩帧追加到分段日志，校验并恢复原始 Context。通过 `snapshot.load_context(snapshot_id, store=root)` 可以离线读取。
+- L3 的 `memory` 管理可重建的稀疏索引、版本、历史查询和保留策略。录制器调用 `memory.manager.record(context, root=root)`，L4 从 `memory.MemoryReader(root)` 读取同一归档。默认根目录为 `snapshot/runs/`。
+- [recorder](recorder/README.md) 是五层之外的命令行程序。它读取采样计划、安排到期的请求、计时并调用 L3 归档。L2 只响应当前请求。归档比较用 `model.observation_key()` 对齐参数、主机、启动、作用域和实例。
 
 ## 调用关系
 
 ```text
 单轮读取      调用方 → collection → model.Context
-定时与归档    recorder → collection → model.Context → snapshot / memory
+定时与归档    recorder → collection → model.Context → memory.manager.record → snapshot
 只读访问      调用方 → interface.MemoryInterface.call → 按操作选择 L2、L3 或 L4
 外部模型      client → interface.Tools → interface.MemoryInterface.call
 精确历史查询  调用方 → memory.MemoryReader → L3 索引与快照

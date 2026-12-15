@@ -1,141 +1,129 @@
-"""Choose archive versions to retain. Snapshot owns all physical archive operations."""
+"""Plan logical retention. Only Snapshot rewrites committed storage."""
 from collections import defaultdict
-from contextlib import nullcontext
-from pathlib import Path
+from datetime import timedelta
 
-from snapshot import store as snapshots
-from . import store
-
-
-def _catalog(db, root, experiment):
-    indexed = store.archive_index(db, root)
-    groups = defaultdict(list)
-    for path in snapshots.archive_dirs(root):
-        item = indexed.pop(str(path), None)
-        if item is not None:
-            if item["experiment_id"] != experiment:
-                continue
-            if snapshots.file_stamp(path) != item["file_stamp"]:
-                manifest = snapshots.read_manifest(path)
-                if snapshots.digest(manifest) != item["digest"]:
-                    raise ValueError(f"indexed archive missing or changed: {path.name}")
-                snapshots.verify_payload(path, manifest)
-            capture = {k: item[k] for k in ("snapshot_id", "source_dir", "digest", "finished_at",
-                                             "host_id", "boot_id")}
-            capture["fk"] = item["id"]
-        else:
-            manifest = snapshots.read_manifest(path)
-            if manifest["experiment_id"] != experiment:
-                continue
-            capture = dict(manifest["observer"], snapshot_id=manifest["snapshot_id"], source_dir=str(path),
-                           digest=snapshots.digest(manifest), finished_at=store.utc(manifest["finished_at"]), fk=None)
-        groups[capture["host_id"]].append(capture)
-    for row in indexed.values():
-        if row["experiment_id"] == experiment:
-            raise ValueError(f"indexed archive missing or changed: {row['snapshot_id']}")
-    return groups
+import model
+from snapshot import log, store as snapshots
+from . import index, store
 
 
-def _unindexed_entries(capture):
-    """A standalone archive has no per-instance index. Inspect it only if it can affect the baseline."""
-    manifest, context = snapshots.load_context(capture["source_dir"])
-    if snapshots.digest(manifest) != capture["digest"]:
-        raise ValueError("archive changed during retention planning")
-    for line, row in enumerate(context["records"], 1):
-        target = row["target"]
-        yield dict(snapshot_id=capture["snapshot_id"], parameter_id=row["parameter_id"],
-                   scope=target["scope"], instance_id=target["instance_id"], status=row["status"],
-                   instant=store.utc(row["observed_at"]), line=line)
-    for skip in context["skipped"]:
-        if "instance_id" in skip:
-            yield dict(skip, snapshot_id=capture["snapshot_id"], instant=capture["finished_at"],
-                       status="skipped", line=None)
-
-
-def _boundary_entries(db, captures, cutoff):
-    ids = []
-    for capture in captures:
-        if capture["fk"] is None:
-            yield from _unindexed_entries(capture)
-        else:
-            ids.append(capture["fk"])
-    if ids:
-        yield from db.execute("""
-            WITH ranked AS (
-                SELECT s.snapshot_id,e.parameter_id,e.scope,e.instance_id,e.status,e.instant,e.line,
-                       row_number() OVER (
-                           PARTITION BY e.parameter_id,e.scope,e.instance_id,e.status
-                           ORDER BY e.instant DESC,s.snapshot_id DESC,e.line DESC) AS rank
-                FROM entries e JOIN snapshots s ON s.id=e.snapshot_fk
-                WHERE e.snapshot_fk IN (SELECT value FROM json_each(?))
-                  AND e.instance_id IS NOT NULL AND e.instant<=?
-            ) SELECT * FROM ranked WHERE rank=1""", (store.encode(ids), cutoff))
-
-
-def _baseline(db, captures, cutoff):
-    """Preserve the anchor at the boundary and the evidence that context_at would return."""
-    completed = [c for c in captures if c["finished_at"] <= cutoff]
+def _baseline(journal, rows, cutoff):
+    completed = [r for r in rows if r["finished_at"] <= cutoff]
     if not completed:
         return set()
     anchor = completed[0]
     protected = {anchor["snapshot_id"]}
-    same_boot = [c for c in completed if c["boot_id"] == anchor["boot_id"]]
-    if len(same_boot) == 1:
-        return protected
     latest = defaultdict(dict)
-    for row in _boundary_entries(db, same_boot, cutoff):
-        if row["instant"] > cutoff:
+    for row in completed:
+        if row["boot_id"] != anchor["boot_id"]:
             continue
-        key = row["parameter_id"], row["scope"], row["instance_id"]
-        states = latest[key]
-        previous = states.get(row["status"])
-        if previous is None or store.entry_order(row) > store.entry_order(previous):
-            states[row["status"]] = row
+        for entry in store.entries(index.read(journal, row)):
+            if entry.instance is None or entry.instant > cutoff:
+                continue
+            states = latest[entry.key, entry.scope, entry.instance]
+            if entry.status not in states or entry.order > states[entry.status].order:
+                states[entry.status] = entry
     for states in latest.values():
-        protected.update(row["snapshot_id"] for row in store.relevant_entries(states))
+        protected.update(entry.sid for entry in store.relevant(states.values()))
     return protected
 
 
-def _plan(db, root, experiment, cutoff, keep_last):
+def _budget_cutoff(rows, limit):
+    """Keep the newest whole timestamp groups that fit. Boundary protection takes priority."""
+    sizes = defaultdict(int)
+    for row in rows:
+        sizes[row["finished_at"]] += row["length"]
+    for stamp in sorted(sizes, reverse=True):
+        limit -= sizes[stamp]
+        if limit < 0:
+            return (model.timestamp(stamp) + timedelta(microseconds=1)).isoformat(timespec="microseconds")
+    return min(sizes, default=None)
+
+
+def _plan(journal, experiment, cutoff, keep_last, protect, max_bytes):
+    groups = defaultdict(list)
+    for row in index.rows(journal, experiment=experiment):
+        groups[row["host_id"]].append(row)
+    if max_bytes is not None:
+        cutoff = _budget_cutoff((r for rows in groups.values() for r in rows), max_bytes)
     candidates, retained = [], []
-    for captures in _catalog(db, root, experiment).values():
-        captures.sort(key=lambda c: (c["finished_at"], c["snapshot_id"]), reverse=True)
+    unknown = set(protect)
+    for rows in groups.values():
+        rows.sort(key=index.order, reverse=True)
         baseline = set()
-        if keep_last and len(captures) > keep_last and captures[-1]["finished_at"] < cutoff:
-            baseline = _baseline(db, captures, cutoff)
-            # A published round may still await sync. Preserve both visible histories.
-            indexed = [c for c in captures if c["fk"] is not None]
-            if indexed and len(indexed) != len(captures):
-                baseline.update(_baseline(db, indexed, cutoff))
-        for i, capture in enumerate(captures):
-            del capture["fk"]
-            if i < keep_last:
+        if keep_last and len(rows) > keep_last and rows[-1]["finished_at"] < cutoff:
+            baseline = _baseline(journal, rows, cutoff)
+        for i, row in enumerate(rows):
+            sid = row["snapshot_id"]
+            item = {k: row[k] for k in ("snapshot_id", "host_id", "boot_id", "finished_at", "length")}
+            unknown.discard(sid)
+            if sid in protect:
+                reason = "protected"
+            elif i < keep_last:
                 reason = "latest"
-            elif capture["finished_at"] >= cutoff:
+            elif row["finished_at"] >= cutoff:
                 reason = "within_retention"
-            elif capture["snapshot_id"] in baseline:
+            elif sid in baseline:
                 reason = "boundary_baseline"
             else:
-                candidates.append(capture)
+                candidates.append(item)
                 continue
-            retained.append(dict(capture, reason=reason))
-    return {"experiment_id": experiment, "before": cutoff, "keep_last_per_host": keep_last,
-            "candidates": candidates, "retained": retained}
+            retained.append(dict(item, reason=reason))
+    if unknown:
+        raise ValueError("protected snapshot unavailable in this experiment")
+    return dict(experiment_id=experiment, before=cutoff, keep_last_per_host=keep_last,
+                candidates=candidates, retained=retained,
+                candidate_bytes=sum(c["length"] for c in candidates), max_bytes=max_bytes,
+                retained_bytes=sum(c["length"] for c in retained))
 
 
-def retention(database, root, experiment, before, *, keep_last=1, apply=False):
-    if not experiment.strip() or type(keep_last) is not int or keep_last < 0:
-        raise ValueError("retention requires an experiment and a nonnegative keep-last")
-    root = Path(root).resolve(strict=True)
-    cutoff = store.utc(before)
-    if not apply:
-        reader = store.connection(database) if Path(database).exists() else nullcontext()
-        with reader as db:
-            return dict(_plan(db, root, experiment, cutoff, keep_last), applied=False)
-    with store.connection(database, write=True) as db:
-        plan = _plan(db, root, experiment, cutoff, keep_last)
-        store.queue_removals(db, ((c["snapshot_id"], c["source_dir"], c["digest"]) for c in plan["candidates"]))
-    # Drain only after the deletion queue is durable. The next write can also recover it.
-    with store.connection(database, write=True):
-        pass
-    return dict(plan, applied=True)
+def _retained(journal, seg, remove):
+    for archive in snapshots.scan(journal, seg):
+        if archive.manifest["snapshot_id"] not in remove:
+            yield archive.frame
+
+
+def _remove(journal, experiment, remove):
+    # Verify candidates and protected evidence before swapping any references.
+    replacements = {}
+    found = set()
+    for seg in journal.segments:
+        if seg["stream"][0] != experiment:
+            continue
+        ids = {a.manifest["snapshot_id"] for a in snapshots.scan(journal, seg)}
+        if ids & remove:
+            replacements[seg["id"]] = None if ids <= remove else _retained(journal, seg, remove)
+            found.update(ids & remove)
+    if found != remove:
+        raise ValueError("retention plan disagrees with committed snapshots")
+    previous = {seg["id"] for seg in journal.segments}
+    journal.rewrite(replacements)
+    for seg in journal.segments:
+        if seg["id"] not in previous:
+            index.checkpoint(journal, seg)
+    index.cleanup(journal)
+
+
+def retention(root, experiment, before=None, *, keep_last=1, protect=(), max_bytes=None, apply=False):
+    model.check_ids(experiment)
+    if type(keep_last) is not int or keep_last < 0:
+        raise ValueError("retention requires a nonnegative keep-last")
+    if (before is None) == (max_bytes is None):
+        raise ValueError("provide exactly one retention cutoff or byte budget")
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+        raise ValueError("retention requires a nonnegative byte budget")
+    protected = set(model.parameter_ids(protect, allow_empty=True))
+    with log.open_log(root, write=apply) as journal:
+        cutoff = index.utc(before) if before is not None else None
+        plan = _plan(journal, experiment, cutoff, keep_last, protected, max_bytes)
+        if apply:
+            _remove(journal, experiment, {c["snapshot_id"] for c in plan["candidates"]})
+        return dict(plan, applied=apply)
+
+
+def delete_experiment(root, experiment):
+    model.check_ids(experiment)
+    with log.open_log(root, write=True) as journal:
+        ids = {r["snapshot_id"] for r in index.rows(journal, experiment=experiment)}
+        _remove(journal, experiment, ids)
+    return {"experiment_id": experiment, "deleted_snapshots": len(ids)}

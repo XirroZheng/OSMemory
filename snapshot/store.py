@@ -1,296 +1,175 @@
-"""Atomically publish and verify one round of unclassified parameter observations."""
+"""One Context per self-contained frame. No discovery, cross-round state or indexes."""
+from collections import defaultdict
 from dataclasses import dataclass
-import hashlib
+from datetime import timezone
 import json
-import os
 from pathlib import Path
-import stat
-from tempfile import TemporaryDirectory
-from typing import NamedTuple
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import model
-from . import comparison
+from . import comparison, log
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 DEFAULT_STORE = Path(__file__).resolve().parent / "runs"
-MANIFEST = "manifest.json"
-OBSERVATIONS = "observations.jsonl"
+CONTEXT_FIELDS = model.Context.__required_keys__ - {"records"}
+FIELDS = CONTEXT_FIELDS | {"snapshot_version", "snapshot_id", "experiment_id", "collection", "counts"}
 
 
-def sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def encode(obj):
-    return json.dumps(obj, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("ascii") + b"\n"
-
-
-def digest(manifest):
-    """Fingerprint the manifest, including the checksum of the observation stream."""
-    return hashlib.sha256(encode(manifest)).hexdigest()
-
-
-def provenance(directory, *, line=None, field=None):
-    if line is not None:
-        return {"file": str(Path(directory) / OBSERVATIONS), "line": line}
-    return {"file": str(Path(directory) / MANIFEST), "field": field}
-
-
-def counts(context: model.Context):
-    rows, skipped = context["records"], context["skipped"]
+def counts(context):
+    rows = context["records"]
     failed = sum(r["status"] != "ok" for r in rows)
     return {"records": len(rows), "ok": len(rows) - failed, "failed": failed,
-            "skipped": len(skipped), "discovered": len(context["selection"]["discovered_ids"])}
+            "skipped": len(context["skipped"]), "discovered": len(context["selection"]["discovered_ids"])}
 
 
-# The JSONL stream contains records. The manifest carries all other Context fields verbatim.
-CONTEXT_FIELDS = model.Context.__required_keys__ - {"records"}
+def _check_targets(context):
+    selection = context["selection"]
+    selectors = selection["selectors"]
+    if "cgroup_targets" not in selectors:
+        return
+    targets = selectors["cgroup_targets"]
+    if not isinstance(targets, list) or not all(isinstance(t, dict) for t in targets):
+        raise ValueError("invalid cgroup targets")
+    identities = [t.get("instance_id") for t in targets]
+    model.check_ids(*identities)
+    expected = set(identities)
+    if len(expected) != len(identities):
+        raise ValueError("duplicate cgroup target")
+    observed = defaultdict(set)
+    for row in context["records"]:
+        key = row["parameter_id"]
+        if key.startswith("linux.cgroup."):
+            target = row["target"]
+            if target["scope"] != "cgroup" or target["instance_id"] not in expected:
+                raise ValueError("observation outside selected cgroups")
+            observed[key].add(target["instance_id"])
+    # Expanded prefixes don't distinguish explicit keys from heterogeneous discovered fields.
+    if not selectors.get("include_prefixes"):
+        for key in observed.keys() & selection["resolved_ids"].keys():
+            if observed[key] != expected:
+                raise ValueError(f"incomplete cgroup target coverage: {key}")
 
 
-def _check_manifest(manifest, sid):
-    if not isinstance(manifest, dict):
+def utc(text):
+    return model.timestamp(text).astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def stream_id(manifest):
+    return [manifest["experiment_id"], manifest["observer"]["host_id"], manifest["observer"]["boot_id"]]
+
+
+def _validate(sid, manifest, records):
+    if not isinstance(manifest, dict) or manifest.keys() != FIELDS or not isinstance(manifest["collection"], dict):
         raise ValueError("invalid snapshot manifest")
-    if manifest.get("snapshot_version") != VERSION:
+    if manifest["snapshot_version"] != VERSION:
         raise ValueError("unsupported snapshot version")
-    fields = CONTEXT_FIELDS | {"snapshot_version", "snapshot_id", "experiment_id", "collection",
-                               "observations_sha256", "counts"}
-    if set(manifest) != fields or not isinstance(manifest["collection"], dict):
-        raise ValueError("invalid manifest fields")
-    if manifest["snapshot_id"] != sid or str(UUID(sid)) != sid:
-        raise ValueError(f"archive identity mismatch in {sid}")
+    if manifest["snapshot_id"] != sid:
+        raise ValueError("archive identity mismatch")
     model.check_ids(manifest["experiment_id"])
+    context = {key: manifest[key] for key in CONTEXT_FIELDS}
+    context["records"] = records
+    model.check_context(context)
+    _check_targets(context)
+    if manifest["counts"] != counts(context):
+        raise ValueError("manifest disagrees with saved observations")
+    return context
 
 
-class Location(NamedTuple):
-    offset: int
-    length: int
-    checksum: bytes
+def prepare(context, experiment, collection_info):
+    model.check_context(context)
+    _check_targets(context)
+    model.check_ids(experiment)
+    if collection_info is not None and not isinstance(collection_info, dict):
+        raise ValueError("invalid collection metadata")
+    sid = str(uuid4())
+    manifest = {"snapshot_version": VERSION, "snapshot_id": sid, "experiment_id": experiment,
+                "collection": {"trigger": "manual"} if collection_info is None else collection_info,
+                "counts": counts(context), **{key: context[key] for key in CONTEXT_FIELDS}}
+    data = [manifest, context["records"]]
+    payload = log.encode(data)
+    if json.loads(payload) != data:
+        raise ValueError("snapshot must round-trip through JSON without loss")
+    instants = {r["observed_at"] for r in context["records"]}
+    instants.add(context["finished_at"])
+    times = [utc(t) for t in instants]
+    return manifest, log.pack(sid, payload), min(times), max(times)
+
+
+def publish(journal, prepared):
+    manifest, frame, low, high = prepared
+    return journal.append(stream_id(manifest), frame, low, high)
+
+
+def save(context: model.Context, *, store=DEFAULT_STORE, experiment="manual", collection_info=None):
+    prepared = prepare(context, experiment, collection_info)
+    with log.open_log(store, write=True, create=True) as journal:
+        publish(journal, prepared)
+    manifest = prepared[0]
+    return manifest["snapshot_id"], manifest
 
 
 @dataclass(frozen=True)
 class Archive:
-    directory: Path
     manifest: dict
     context: model.Context
-    locations: list[Location]
+    offset: int
+    frame: bytes
+
+    @property
+    def digest(self):
+        return log.TRAILER.unpack_from(self.frame, -log.TRAILER.size)[0].hex()
 
 
-def _positions(lines):
-    offset = 0
-    for raw in lines:
-        yield Location(offset, len(raw), hashlib.sha256(raw).digest())
-        offset += len(raw)
+def _read(fp, seg):
+    offset = fp.tell()
+    sid, payload, frame = log.read_frame(fp, seg["end"])
+    manifest, records = json.loads(payload)
+    context = _validate(sid, manifest, records)
+    if stream_id(manifest) != seg["stream"]:
+        raise ValueError("snapshot stream mismatch")
+    return Archive(manifest, context, offset, frame)
 
 
-def save(context: model.Context, *, store=DEFAULT_STORE, experiment="manual", collection_info=None):
-    archive = publish(context, store=store, experiment=experiment, collection_info=collection_info)
-    return archive.directory, archive.manifest
+def read_at(journal, seg, offset, sid, digest):
+    journal.check(seg)
+    with journal.path(seg).open("rb") as fp:
+        fp.seek(offset)
+        archive = _read(fp, seg)
+    if archive.manifest["snapshot_id"] != sid or archive.digest != digest:
+        raise ValueError("snapshot and index disagree")
+    return archive
 
 
-def publish(context: model.Context, *, store=DEFAULT_STORE, experiment="manual", collection_info=None):
-    """Verify and publish exactly the supplied Context. Never rediscover or re-read parameters."""
-    model.check_context(context)
-    rows = context["records"]
-    lines = [encode(row) for row in rows]
-    payload = b"".join(lines)
-    locations = list(_positions(lines))
-    manifest = {
-        "snapshot_version": VERSION, "snapshot_id": str(uuid4()), "experiment_id": experiment,
-        "collection": {"trigger": "manual"} if collection_info is None else collection_info,
-        "observations_sha256": hashlib.sha256(payload).hexdigest(), "counts": counts(context),
-        **{key: context[key] for key in CONTEXT_FIELDS},
-    }
-    _check_manifest(manifest, manifest["snapshot_id"])
-    store = Path(store).resolve()
-    store.mkdir(parents=True, exist_ok=True, mode=0o700)
-    destination = store / manifest["snapshot_id"]
-    with TemporaryDirectory(dir=store, prefix=".capture-") as tmp:
-        staged = Path(tmp) / destination.name
-        staged.mkdir(mode=0o700)
-        for name, data in ((OBSERVATIONS, payload), (MANIFEST, encode(manifest))):
-            with (staged / name).open("xb") as out:
-                out.write(data)
-                out.flush()
-                os.fsync(out.fileno())
-        sync_directory(staged)
-        staged.rename(destination)
-        sync_directory(store)
-    return Archive(destination, manifest, context, locations)
+def scan(journal, seg, *, offset=0, count=0, chain=""):
+    """Validate a segment or extend an authenticated prefix, including frame order."""
+    journal.check(seg)
+    with journal.path(seg).open("rb") as fp:
+        fp.seek(offset)
+        while fp.tell() < seg["end"]:
+            archive = _read(fp, seg)
+            chain = log.chain(chain, archive.frame)
+            count += 1
+            yield archive
+        if fp.tell() != seg["end"] or count != seg["count"] or chain != seg["chain"]:
+            raise ValueError("segment count or checksum mismatch")
 
 
-def _read_manifest(path, sid):
-    meta = path / MANIFEST
-    if path.is_symlink() or not path.is_dir() or meta.is_symlink() or not meta.is_file():
-        raise ValueError(f"invalid snapshot directory or manifest: {path}")
-    manifest = json.loads(meta.read_bytes())
-    _check_manifest(manifest, sid)
-    return manifest
+def load_context(snapshot_id, *, store=DEFAULT_STORE):
+    """Index-independent read for recovery and inspection."""
+    model.check_ids(snapshot_id)
+    with log.open_log(store) as journal:
+        for seg in reversed(journal.segments):
+            journal.check(seg)
+            with journal.path(seg).open("rb") as fp:
+                offset = log.find_offset(fp, seg["end"], snapshot_id)
+                if offset is not None:
+                    fp.seek(offset)
+                    archive = _read(fp, seg)
+                    return archive.manifest, archive.context
+    raise ValueError(f"unknown snapshot: {snapshot_id}")
 
 
-def file_stamp(directory):
-    """Cheap invalidation hint for immutable archives. Not a content digest."""
-    path = Path(directory)
-    if path.is_symlink() or not path.is_dir():
-        raise ValueError(f"invalid snapshot directory: {path}")
-    parts = []
-    for name in (MANIFEST, OBSERVATIONS):
-        info = (path / name).lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"invalid snapshot file: {path / name}")
-        parts.extend((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    return hashlib.sha256(encode(parts)).digest()
-
-
-def verify_payload(directory, manifest):
-    """Check a previously validated payload without decoding it again."""
-    with (Path(directory) / OBSERVATIONS).open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != manifest["observations_sha256"]:
-            raise ValueError("observations checksum mismatch")
-
-
-def read_manifest(directory):
-    directory = Path(directory)
-    manifest = _read_manifest(directory, directory.name)
-    data = directory / OBSERVATIONS
-    if data.is_symlink() or not data.is_file():
-        raise ValueError(f"invalid observation file: {data}")
-    return manifest
-
-
-def _read_context(directory, manifest):
-    payload = (directory / OBSERVATIONS).read_bytes()
-    if hashlib.sha256(payload).hexdigest() != manifest["observations_sha256"]:
-        raise ValueError("observations checksum mismatch")
-    lines = payload.splitlines(keepends=True)
-    rows = [json.loads(line) for line in lines]
-    context = {key: manifest[key] for key in CONTEXT_FIELDS}
-    context["records"] = rows
-    model.check_context(context)
-    if manifest["counts"] != counts(context):
-        raise ValueError("manifest disagrees with saved observations")
-    return Archive(directory, manifest, context, list(_positions(lines)))
-
-
-def open_archive(directory) -> Archive:
-    path = Path(directory)
-    return _read_context(path, read_manifest(path))
-
-
-def load_context(directory) -> tuple[dict, model.Context]:
-    archive = open_archive(directory)
-    return archive.manifest, archive.context
-
-
-def reusable_records(directory, stamp, locations, records):
-    """Reuse already read rows only while the archive and each indexed checksum still agree."""
-    return (file_stamp(directory) == stamp
-            and all(record is not None and hashlib.sha256(encode(record)).digest() == loc.checksum
-                    for loc, record in zip(locations, records, strict=True)))
-
-
-def read_indexed(directory, fingerprint, locations):
-    """Authenticate the manifest and only the requested byte ranges, in input order."""
-    path = Path(directory)
-    manifest = read_manifest(path)
-    if digest(manifest) != fingerprint:
-        raise ValueError(f"{path.name}: source no longer matches the indexed snapshot")
-    if not locations:
-        return manifest, []
-    result = []
-    with (path / OBSERVATIONS).open("rb") as stream:
-        for offset, length, checksum in locations:
-            if offset < 0 or length <= 0:
-                raise ValueError("invalid observation position")
-            stream.seek(offset)
-            raw = stream.read(length)
-            if len(raw) != length or hashlib.sha256(raw).digest() != checksum:
-                raise ValueError(f"{path.name}: indexed observation checksum mismatch")
-            result.append(json.loads(raw))
-    return manifest, result
-
-
-def compare(before_dir, after_dir, parameter_id=None):
-    before, left = load_context(before_dir)
-    after, right = load_context(after_dir)
-    return comparison.compare(before, after, left["records"], right["records"], parameter_id)
-
-
-def archive_dirs(root):
-    """Ignore unrelated files and private staging areas, never accept a renamed archive."""
-    root = Path(root).resolve(strict=True)
-    if not root.is_dir():
-        raise ValueError(f"not a snapshot archive: {root}")
-    for path in sorted(root.iterdir()):
-        if path.name.startswith("."):
-            continue
-        try:
-            sid = str(UUID(path.name))
-        except ValueError:
-            if not path.is_symlink() and (path / MANIFEST).is_file():
-                raise ValueError(f"invalid snapshot directory name: {path}")
-            continue
-        if path.name != sid or path.is_symlink() or not path.is_dir():
-            raise ValueError(f"invalid snapshot directory: {path}")
-        yield path
-
-
-def check_removal_files(path):
-    if path.is_symlink() or not path.is_dir():
-        raise ValueError(f"unexpected snapshot directory: {path}")
-    allowed = {MANIFEST, OBSERVATIONS}
-    for child in path.iterdir():
-        if child.name not in allowed or child.is_symlink() or not child.is_file():
-            raise ValueError(f"unexpected file in snapshot selected for removal: {child}")
-
-
-def experiment_archives(root, experiment):
-    """Enumerate metadata only. Verify deletion targets before committing a removal."""
-    for path in archive_dirs(root):
-        manifest = read_manifest(path)
-        if manifest["experiment_id"] == experiment:
-            yield path, manifest
-
-
-def verify_removal(directory, fingerprint, *, queued=False):
-    path = Path(directory)
-    check_removal_files(path)
-    manifest = read_manifest(path)
-    if digest(manifest) != fingerprint:
-        raise ValueError(f"{path.name}: deletion target has changed")
-    if queued:
-        verify_payload(path, manifest)
-    else:
-        _read_context(path, manifest)
-
-
-def remove(directory, snapshot_id, fingerprint):
-    """Resume an interrupted removal. Keep the manifest until the data file is gone."""
-    source = Path(directory)
-    if (not source.is_absolute() or source.name != snapshot_id or str(UUID(snapshot_id)) != snapshot_id
-            or source.parent.resolve() != source.parent):
-        raise ValueError("invalid queued snapshot path")
-    staged = source.with_name("." + snapshot_id + ".memory-delete")
-    if source.exists() or source.is_symlink():
-        verify_removal(source, fingerprint, queued=True)
-        if staged.exists() or staged.is_symlink():
-            raise ValueError(f"{snapshot_id}: deletion target has changed")
-        source.rename(staged)
-    elif staged.exists() or staged.is_symlink():
-        check_removal_files(staged)
-        if any(staged.iterdir()):
-            manifest = _read_manifest(staged, snapshot_id)
-            if digest(manifest) != fingerprint:
-                raise ValueError(f"{snapshot_id}: staged deletion target has changed")
-            if (staged / OBSERVATIONS).exists():
-                verify_payload(staged, manifest)
-    if staged.exists():
-        for name in (OBSERVATIONS, MANIFEST):
-            (staged / name).unlink(missing_ok=True)
-        staged.rmdir()
-    if source.parent.is_dir():
-        sync_directory(source.parent)
+def compare(before, after, parameter_id=None, *, store=DEFAULT_STORE):
+    a, left = load_context(before, store=store)
+    b, right = load_context(after, store=store)
+    return comparison.compare(a, b, left["records"], right["records"], parameter_id)

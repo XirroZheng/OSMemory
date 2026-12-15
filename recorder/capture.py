@@ -11,7 +11,7 @@ def child_cpu_us():
     return round((usage.ru_utime + usage.ru_stime) * 1e6)
 
 
-def capture(args, *, database=None, collection_info=None):
+def capture(args, *, collection_info=None):
     """One scheduled or manual round. Only this caller knows about CLI options and read plans."""
     if not args.experiment.strip():
         raise ValueError("experiment ID must be nonempty")
@@ -24,16 +24,13 @@ def capture(args, *, database=None, collection_info=None):
     collection_info["process_cpu_us"] = (time.process_time_ns() - cpu) // 1000
     collection_info["children_cpu_us"] = child_cpu_us() - children
     metadata = dict(experiment=args.experiment, collection_info=collection_info)
-    if database is None:
-        from snapshot.store import save
-        return save(context, store=args.store, **metadata)
     from memory.manager import record
-    return record(context, database, root=args.store, **metadata)
+    return record(context, root=args.store, **metadata)
 
 
 def save_and_report(args, *, collection_info=None):
-    path, manifest = capture(args, database=args.memory_db, collection_info=collection_info)
-    print(path, flush=True)
+    sid, manifest = capture(args, collection_info=collection_info)
+    print(sid, flush=True)
     print(manifest["status"], manifest["counts"], file=sys.stderr)
     for group, error in manifest["issues"].items():
         print(group, error, file=sys.stderr)

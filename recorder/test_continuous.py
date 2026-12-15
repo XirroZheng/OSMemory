@@ -8,13 +8,14 @@ from unittest.mock import patch
 from collection import Options
 from recorder import continuous, schedule
 from memory import store as memory
+from memory.retention import delete_experiment
 from snapshot import store as snapshots
 
 
 class ContinuousTests(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.args = Namespace(store=self.root / "archive", memory_db=self.root/"memory.db", experiment="test",
+        self.args = Namespace(store=self.root / "archive", experiment="test",
                               min_free_mib=1, options=Options(("os.meminfo.MemAvailable",)))
 
     def test_schedule_selection(self):
@@ -47,16 +48,16 @@ class ContinuousTests(TestCase):
         with patch.object(schedule,"watch",exercise):
             continuous.run(self.args)
             continuous.run(self.args)
-        items = memory.list_snapshots(self.args.memory_db)
+        items = memory.list_snapshots(self.args.store)
         self.assertEqual(len(items),4)
-        paths=[Path(r["source_dir"]) for r in items]
-        first, second, third, fourth = [snapshots.load_context(p)[0] for p in paths]
+        ids = [r["snapshot_id"] for r in items]
+        first, second, third, fourth = [snapshots.load_context(sid, store=self.args.store)[0] for sid in ids]
         self.assertEqual(first["collection"]["omitted_low_space"], {"slow":1,"fast":1})
         self.assertEqual(third["collection"]["previous_snapshot"]["snapshot_id"], second["snapshot_id"])
-        copy = shutil.copytree(paths[1],self.root/"standalone"/paths[1].name)
-        self.assertEqual(snapshots.load_context(copy)[0], second)
-        self.assertEqual(memory.rebuild(self.args.memory_db,self.args.store)["inserted"],4)
-        self.assertEqual(memory.delete_experiment(self.args.memory_db,"test",self.args.store)["deleted_snapshots"],4)
+        copy = shutil.copytree(self.args.store, self.root / "standalone")
+        self.assertEqual(snapshots.load_context(ids[1], store=copy)[0], second)
+        self.assertEqual(memory.rebuild(self.args.store)["inserted"],4)
+        self.assertEqual(delete_experiment(self.args.store, "test")["deleted_snapshots"],4)
 
     def test_coalesce_due_and_skip_overruns(self):
         now = [0]

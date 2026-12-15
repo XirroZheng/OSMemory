@@ -1,178 +1,193 @@
-"""Coordinate the immutable snapshot archive and its rebuildable Memory index."""
+"""Record complete rounds and reconstruct evidence at exact completion boundaries."""
 from collections import defaultdict
 from datetime import datetime
-import sqlite3
+import heapq
 
 import model
-from snapshot import comparison
-from snapshot import store as snapshots
-from . import store
+from snapshot import comparison, log, store as snapshots
+from . import index, store
 from .retention import retention
 
 
-def record(context: model.Context, database, *, root=snapshots.DEFAULT_STORE, experiment="manual",
-           collection_info=None):
-    archive = snapshots.publish(context, store=root, experiment=experiment, collection_info=collection_info)
-    path, manifest = archive.directory, archive.manifest
-    try:
-        store.register(database, archive)
-    except (sqlite3.Error, ValueError, OSError) as exc:
-        raise ValueError(f"published {path}, indexing failed: {exc}; run memory sync on {path.parent}") from exc
-    return path, manifest
-
-
-def latest_version(database, experiment, host_id):
-    """Stream cursor used when resuming a continuous run."""
-    with store.connection(database) as db:
-        item = next(_version_rows(db, experiment, host_id, latest=True), None)
-        return {k: item[k] for k in ("snapshot_id", "finished_at", "boot_id")} if item else None
-
-
-def versions(database, experiment, host_id, *, at=None):
-    """Order retained captures by completion, including late imports, with a deterministic tie break."""
-    cutoff = store.utc(at) if at is not None else None
-    with store.connection(database) as db:
-        items = _version_rows(db, experiment, host_id, cutoff, latest=bool(cutoff))
-        results = (_version(row) for row in items)
-        return next(results, None) if cutoff else list(results)
-
-
-def _version_rows(db, experiment, host_id, cutoff=None, *, latest=False):
-    model.check_ids(experiment, host_id)
-    query = "SELECT * FROM snapshots WHERE experiment_id=? AND host_id=?"
-    params = [experiment, host_id]
-    if cutoff:
-        query += " AND finished_at<=?"
-        params.append(cutoff)
-    query += " ORDER BY finished_at DESC,snapshot_id DESC LIMIT 1" if latest else " ORDER BY finished_at,snapshot_id"
-    return db.execute(query, params)
+def record(context: model.Context, *, root=snapshots.DEFAULT_STORE, experiment="manual", collection_info=None):
+    prepared = snapshots.prepare(context, experiment, collection_info)
+    manifest = prepared[0]
+    with log.open_log(root, write=True, create=True) as journal:
+        seg, sealed = snapshots.publish(journal, prepared)
+        if sealed:
+            index.checkpoint(journal, sealed)
+        if seg["count"] % index.BLOCK == 0:
+            index.checkpoint(journal, seg)
+    return manifest["snapshot_id"], manifest
 
 
 def _version(row):
-    return dict(store.summary(row), snapshot_digest=row["digest"])
+    return dict(store.summary(row), snapshot_digest=row["snapshot_digest"])
 
 
-def _latest_entries(db, anchors, keys, scope, instance_id, cutoff):
-    """Seek the last observation per anchor, parameter and status within its own boot."""
-    query = f"""WITH wanted(key) AS (SELECT value FROM json_each(:keys)),
-                     states(kind) AS (VALUES ('ok'),('read_error'),('skipped'))
-        SELECT a.snapshot_id AS anchor_id, {store.EVENT_COLUMNS}, s.host_id, s.boot_id, s.file_stamp, w.key
-        FROM snapshots a CROSS JOIN wanted w CROSS JOIN states st
-        JOIN entries e ON e.rowid=(
-            SELECT x.rowid FROM entries x JOIN snapshots b ON b.id=x.snapshot_fk
-            WHERE x.parameter_id=w.key AND x.scope=:scope AND x.instance_id=:instance
-              AND x.status=st.kind AND x.instant<=COALESCE(:cutoff,a.finished_at)
-              AND (b.finished_at,b.snapshot_id)<=(a.finished_at,a.snapshot_id)
-              AND b.experiment_id=a.experiment_id AND b.host_id=a.host_id AND b.boot_id=a.boot_id
-            ORDER BY x.instant DESC,b.snapshot_id DESC,x.line DESC LIMIT 1)
-        JOIN snapshots s ON s.id=e.snapshot_fk
-        WHERE a.id IN (SELECT value FROM json_each(:anchors))"""
-    return db.execute(query, dict(keys=store.encode(keys), scope=scope, instance=instance_id,
-                                  cutoff=cutoff, anchors=store.encode([a["id"] for a in anchors])))
+def _latest(journal, experiment, host_id, cutoff=None):
+    model.check_ids(experiment, host_id)
+    segments = index.segments(journal, experiment=experiment, host_id=host_id)
+    for group in reversed(list(index.groups(segments))):
+        if cutoff is not None and group[0]["low"] > cutoff:
+            continue
+        rows = index.rows(journal, selected=group)
+        latest = max((r for r in rows if cutoff is None or r["finished_at"] <= cutoff), key=index.order, default=None)
+        if latest:
+            return latest
+    return None
 
 
-def _fields(keys, anchor=None, coverage=None):
+def latest_version(root, experiment, host_id):
+    with log.open_log(root) as journal:
+        row = _latest(journal, experiment, host_id)
+        return {k: row[k] for k in ("snapshot_id", "finished_at", "boot_id")} if row else None
+
+
+def versions(root, experiment, host_id, *, at=None):
+    model.check_ids(experiment, host_id)
+    with log.open_log(root) as journal:
+        if at is not None:
+            row = _latest(journal, experiment, host_id, index.utc(at))
+            return _version(row) if row else None
+        rows = index.rows(journal, experiment=experiment, host_id=host_id)
+        return [_version(row) for row in sorted(rows, key=index.order)]
+
+
+def _result(experiment, host, scope, instance, at, keys, anchor=None, latest=None):
     fields = {}
-    view = None
     for key in keys:
-        status = coverage.get(key) if anchor else "no_snapshot"
-        field = {"latest_attempt": None, "last_success": None, "latest_failure_since_success": None}
-        if anchor and status not in ("ok", "read_error"):
-            if view is None:
-                manifest, _ = store.indexed_rows(anchor, [])
-                view = comparison.SelectionView(manifest)
-            field["selection_at_anchor"] = view.for_key(key)
-            status = status or comparison.gap_status(manifest)
-        field["coverage_at_anchor"] = status
+        field = dict(latest_attempt=None, last_success=None, latest_failure_since_success=None,
+                     coverage_at_anchor="no_snapshot")
         fields[key] = field
-    return fields
+        if anchor is None:
+            continue
+        status = anchor.target(key, scope, instance, at)["status"]
+        field["coverage_at_anchor"] = status
+        if status not in ("ok", "read_error"):
+            field["selection_at_anchor"] = anchor.selection(key)
+        states = latest[key]
+        for entry in store.relevant(pair[0] for pair in states.values()):
+            age = datetime.fromisoformat(at) - datetime.fromisoformat(entry.instant)
+            event = dict(states[entry.status][1], age_seconds=age.total_seconds())
+            if field["latest_attempt"] is None:
+                field["latest_attempt"] = event
+            if entry.status == "ok":
+                field["last_success"] = event
+            elif entry.status == "read_error":
+                field["latest_failure_since_success"] = event
+    return dict(at=at, experiment_id=experiment, host_id=host, scope=scope, instance_id=instance,
+                anchor=_version(anchor.row) if anchor else None, fields=fields)
 
 
-def _contexts(db, anchors, keys, scope, instance_id, *, cutoff=None, frames=None):
-    """Resolve one or more anchors together. A frame's last success may predate that frame."""
-    entries = store.frame_entries(db, anchors, store.encode(keys), coverage_only=True)
+def _timeline(journal, stream, anchors, wanted, scope, instance, *, reverse):
+    """A single anchor can stop once even the newest possible earlier value is too old."""
+    experiment, host, boot = stream
+    ceiling = max(map(index.order, anchors.values()))
+    selected = index.segments(journal, experiment=experiment, host_id=host, boot_id=boot)
+    groups = index.groups(s for s in selected if s["low"] <= ceiling[0])
+    for group in reversed(list(groups)) if reverse else groups:
+        rows = index.rows(journal, selected=group, keys=wanted, scope=scope, instance_id=instance,
+                          anchors=anchors)
+        ordered = sorted((r for r in rows if index.order(r) <= ceiling), key=index.order)
+        if not reverse:
+            for row in ordered:
+                yield row, None
+            continue
+        # Use observation time as well as completion time. Late timestamps are legal.
+        upper = (group[0]["low"], "")
+        bounds = []
+        for row in ordered:
+            bounds.append(upper)
+            upper = max(upper, (max(row["last_observed"], row["finished_at"]), row["snapshot_id"]))
+        for row, bound in zip(reversed(ordered), reversed(bounds), strict=True):
+            yield row, bound
+
+
+def _contexts(journal, anchors, keys, scope, instance, *, cutoff=None):
+    """Sweep once per boot. Future-dated samples wait for their own observation time."""
     results = {}
-    for anchor in anchors:
-        at = cutoff or anchor["finished_at"]
-        coverage = store.target_coverage(entries.pop(anchor["id"], ()), scope, instance_id, at)
-        results[anchor["snapshot_id"]] = {
-            "at": at, "experiment_id": anchor["experiment_id"], "host_id": anchor["host_id"],
-            "scope": scope, "instance_id": instance_id, "anchor": _version(anchor),
-            "fields": _fields(keys, anchor, coverage)}
-
-    latest = defaultdict(dict)
-    for row in _latest_entries(db, anchors, keys, scope, instance_id, cutoff):
-        latest[row["anchor_id"], row["key"]][row["status"]] = row
-    # Several anchors may refer to the same old observation. Read it only once.
-    selected = [row for group in latest.values() for row in store.relevant_entries(group)]
-    unique = {(r["snapshot_id"], r["key"]): r for r in selected}
-    events = dict(zip(unique, store.events(unique.values(), frames=frames), strict=True))
-    for row in selected:
-        result = results[row["anchor_id"]]
-        field = result["fields"][row["key"]]
-        age = datetime.fromisoformat(result["at"]) - datetime.fromisoformat(row["instant"])
-        event = dict(events[row["snapshot_id"], row["key"]], snapshot_finished_at=row["finished_at"],
-                     age_seconds=age.total_seconds())
-        if field["latest_attempt"] is None:
-            field["latest_attempt"] = event
-        if event["status"] == "ok":
-            field["last_success"] = event
-        elif event["status"] == "read_error":
-            field["latest_failure_since_success"] = event
+    groups = defaultdict(dict)
+    for sid, row in anchors.items():
+        groups[row["experiment_id"], row["host_id"], row["boot_id"]][sid] = row
+    wanted = set(keys)
+    for stream, group in groups.items():
+        experiment, host, _ = stream
+        latest = defaultdict(dict)
+        pending = []
+        single = len(group) == 1
+        anchor = None
+        if single:
+            at = cutoff or next(iter(group.values()))["finished_at"]
+        for row, bound in _timeline(journal, stream, group, wanted, scope, instance, reverse=single):
+            if not single:
+                at = row["finished_at"]
+            current = store.Round(journal, row, wanted)
+            for key, entries in current.by_key.items():
+                for entry in entries:
+                    if entry.scope == scope and entry.instance == instance:
+                        event = current.event(key, entry)
+                        event["snapshot_finished_at"] = row["finished_at"]
+                        heapq.heappush(pending, (entry.order, key, entry, event))
+            while pending and pending[0][0][0] <= at:
+                _, key, entry, event = heapq.heappop(pending)
+                states = latest[key]
+                if entry.status not in states or entry.order > states[entry.status][0].order:
+                    states[entry.status] = entry, event
+            sid = row["snapshot_id"]
+            if single:
+                if sid in group:
+                    anchor = current
+                if all("ok" in latest[k] and latest[k]["ok"][0].order[:2] > bound for k in keys):
+                    break
+            elif sid in group:
+                results[sid] = _result(experiment, host, scope, instance, at, keys, current, latest)
+        if single:
+            results[anchor.row["snapshot_id"]] = _result(experiment, host, scope, instance, at, keys, anchor, latest)
     return results
 
 
-def context_at(database, parameter_ids, *, experiment, host_id, scope, instance_id, at, anchor_id=None):
-    """Last retained evidence per canonical field for one target in the boot observed at T."""
-    cutoff = store.utc(at)
-    model.check_ids(scope, instance_id)
+def context_at(root, parameter_ids, *, experiment, host_id, scope, instance_id, at, anchor_id=None):
+    cutoff = index.utc(at)
+    model.check_ids(experiment, host_id, scope, instance_id)
     keys = model.parameter_ids(parameter_ids)
-    with store.connection(database) as db:
+    with log.open_log(root) as journal:
         if anchor_id is None:
-            row = next(_version_rows(db, experiment, host_id, cutoff, latest=True), None)
+            row = _latest(journal, experiment, host_id, cutoff)
             if row is None:
-                return {"at": cutoff, "experiment_id": experiment, "host_id": host_id, "scope": scope,
-                        "instance_id": instance_id, "anchor": None, "fields": _fields(keys)}
+                return _result(experiment, host_id, scope, instance_id, cutoff, keys)
+            anchor_id = row["snapshot_id"]
         else:
-            row = store.anchors(db, [anchor_id], experiment, host_id)[anchor_id]
+            row = index.lookup(journal, [anchor_id], experiment=experiment, host_id=host_id)[anchor_id]
             if row["finished_at"] != cutoff:
                 raise ValueError(f"snapshot is unavailable at this point: {anchor_id}")
-        return _contexts(db, [row], keys, scope, instance_id, cutoff=cutoff)[row["snapshot_id"]]
+        return _contexts(journal, {anchor_id: row}, keys, scope, instance_id, cutoff=cutoff)[anchor_id]
 
 
-def contexts_for_frames(database, frames):
-    """Restore the exact completion context of selected frames from one target and selection."""
+def contexts_for_frames(root, frames):
     frames = list(frames)
     if not frames:
         return {}
     first = frames[0]
     scope, instance = first["scope"], first["instance_id"]
-    model.check_ids(scope, instance)
+    model.check_ids(scope, instance, first["experiment_id"], first["host_id"])
     keys = model.parameter_ids(list(first["fields"]))
-    by_id = {frame["snapshot_id"]: frame for frame in frames}
-    with store.connection(database) as db:
-        anchors = store.anchors(db, by_id, first["experiment_id"], first["host_id"])
+    with log.open_log(root) as journal:
+        anchors = index.lookup(journal, [f["snapshot_id"] for f in frames],
+                               experiment=first["experiment_id"], host_id=first["host_id"])
         for frame in frames:
             anchor = anchors[frame["snapshot_id"]]
             if (frame["scope"] != scope or frame["instance_id"] != instance
                     or frame["fields"].keys() != first["fields"].keys()
                     or any(frame[k] != anchor[k] for k in ("experiment_id", "host_id", "boot_id", "finished_at"))):
                 raise ValueError("inconsistent frame selection or changed archive")
-        return _contexts(db, anchors.values(), keys, scope, instance, frames=by_id)
+        return _contexts(journal, anchors, keys, scope, instance)
 
 
-def _evidence(db, snapshot_id, key):
-    source = db.execute("SELECT * FROM snapshots WHERE snapshot_id=?", (snapshot_id,)).fetchone()
-    if source is None:
-        raise ValueError(f"unknown snapshot: {snapshot_id}")
-    rows = db.execute("""SELECT * FROM entries WHERE snapshot_fk=? AND parameter_id=?
-                         AND line IS NOT NULL ORDER BY line""", (source["id"], key)).fetchall()
-    return store.indexed_rows(source, rows)
-
-
-def changes(database, before, after, parameter_id):
+def changes(root, before, after, parameter_id):
     model.check_ids(before, after, parameter_id)
-    with store.connection(database) as db:
-        first, left = _evidence(db, before, parameter_id)
-        second, right = (first, left) if before == after else _evidence(db, after, parameter_id)
-    return comparison.compare(first, second, left, right, parameter_id)
+    with log.open_log(root) as journal:
+        sources = index.lookup(journal, [before, after])
+        a = index.read(journal, sources[before])
+        b = a if before == after else index.read(journal, sources[after])
+    return comparison.compare(a.manifest, b.manifest, a.context["records"], b.context["records"], parameter_id)

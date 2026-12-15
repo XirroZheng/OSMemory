@@ -73,13 +73,13 @@ PY
 
 ## 查询经过授权的历史
 
-已有真实归档与索引时，在相同的 Python 代码中用下面的配置替换上面的 `api` 和问答部分。按实际情况修改数据库路径、实验名、授权起止时间和实例。这里绑定当前启动周期，其他启动的快照不会入选。没有历史时先通过已有的 [采集归档入口](../collection/README.md) 建立记录。
+已有真实归档与索引时，在相同的 Python 代码中用下面的配置替换上面的 `api` 和问答部分。按实际情况修改归档根目录、实验名、授权起止时间和实例。这里绑定当前启动周期，其他启动的快照不会入选。没有历史时先通过已有的 [采集归档入口](../collection/README.md) 建立记录。
 
 ```python
 from client import Budget
 
 api = MemoryInterface(
-    MemoryReader("memory/osmemory.sqlite3"), experiment="trial",
+    MemoryReader("snapshot/runs"), experiment="trial",
     host_id=target["host_id"], boot_id=target["boot_id"],
     scope=target["scope"], instance_id=target["instance_id"],
     since="2026-12-01T00:00:00+08:00", until="2026-12-02T00:00:00+08:00",

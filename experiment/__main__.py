@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import random
 import re
-import sqlite3
 import sys
 
 from client import Budget, ChatCompletions
@@ -58,7 +57,7 @@ def _digest(root):
 
 
 def offline(root, dataset):
-    reader = MemoryReader(root / "index.sqlite3")
+    reader = MemoryReader(root / "snapshots")
     scores = []
     for c in dataset["cases"]:
         metrics = evaluate(reader, c)
@@ -111,7 +110,7 @@ def run(root, args):
         dump(folder / "config.json", config)
     with (folder / "config.json").open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _execute(folder, MemoryReader(root / "index.sqlite3"), jobs, client, budget)
+        _execute(folder, MemoryReader(root / "snapshots"), jobs, client, budget)
     return session_report(folder)
 
 
@@ -156,5 +155,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         sys.exit(f"experiment: {exc}")

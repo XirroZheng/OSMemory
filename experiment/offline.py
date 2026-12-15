@@ -1,7 +1,6 @@
 """Phase 1 offline checks for a single ordered stream, independently of the LLM."""
-from contextlib import closing
+from itertools import pairwise
 from datetime import datetime, timedelta
-import sqlite3
 from time import perf_counter
 
 from retrieval import Change, Query, search_report
@@ -43,22 +42,11 @@ def _context(reader, case):
                 locf_stale=success is not None and success is not anchor)
 
 
-def _sql_edges(rows, center):
-    """Single identity, boot, key and raw string type, ordered by replay position."""
-    statement = """
-        WITH pairs AS (
-            SELECT pos, sid, value, lag(sid) OVER w AS prev_sid, lag(value) OVER w AS prev_value
-            FROM samples WHERE status='ok' AND pos BETWEEN ? AND ?
-            WINDOW w AS (ORDER BY pos)
-        )
-        SELECT prev_sid, sid FROM pairs WHERE prev_value <> value ORDER BY pos DESC
-    """
-    with closing(sqlite3.connect(":memory:")) as db:
-        db.execute("CREATE TABLE samples(pos INTEGER PRIMARY KEY, sid TEXT, status TEXT, value TEXT)")
-        db.executemany("INSERT INTO samples VALUES (?, ?, ?, ?)",
-                       ((i, r["snapshot_id"], r["status"], r["value"]) for i, r in enumerate(rows)))
-        return (db.execute(statement, (0, len(rows) - 1)).fetchall(),
-                db.execute(statement, (center - 1, center + 1)).fetchall())
+def _edges(rows):
+    """Compare adjacent successful observations in replay order, newest change first."""
+    valid = (row for row in rows if row["status"] == "ok")
+    return [(a["snapshot_id"], b["snapshot_id"]) for a, b in pairwise(valid)
+            if a["value"] != b["value"]][::-1]
 
 
 def _retrieve(reader, case, **window):
@@ -75,20 +63,20 @@ def evaluate(reader, case):
     """Score one replay. Complete evidence requires both directed edges, not just a middle ID."""
     results = _context(reader, case)
     rows, i = case["rows"], case["center"]
-    recent, sql_window = _sql_edges(rows, i)
+    recent, recent_window = _edges(rows), _edges(rows[i - 1:i + 2])
     ranked, rounds, full_ms = _retrieve(reader, case)
     end = datetime.fromisoformat(rows[i + 1]["finished_at"]) + timedelta(microseconds=1)
     window, _, window_ms = _retrieve(reader, case, since=rows[i - 1]["finished_at"], until=end.isoformat())
     results.update(
         changes_ok=sorted(ranked) == sorted(recent),
-        window_changes_ok=sorted(window) == sorted(sql_window),
+        window_changes_ok=sorted(window) == sorted(recent_window),
         l4_rounds=rounds, l4_full_ms=full_ms, l4_window_ms=window_ms,
     )
     if case["label"] == "drop":
         a, b, c = (r["snapshot_id"] for r in rows[i - 1:i + 2])
         gold = {(a, b), (b, c)}
         for name, edges in (("recent", recent), ("l4", ranked),
-                            ("sql_window", sql_window), ("l4_window", window)):
+                            ("recent_window", recent_window), ("l4_window", window)):
             for k in (1, 2, 3, 5):
                 results[f"{name}_hit@{k}"] = gold.issubset(edges[:k])
     return results

@@ -104,7 +104,7 @@ def _archive(root, key, values, center, gap=None):
     for i, v in enumerate(values):
         mask = gap if i == center else None
         ctx = _project(observer, key, v, i, mask)
-        _, manifest = record(ctx, root / "index.sqlite3", root=root / "snapshots", experiment=experiment)
+        _, manifest = record(ctx, root=root / "snapshots", experiment=experiment)
         rows.append(dict(snapshot_id=manifest["snapshot_id"], finished_at=ctx["finished_at"],
                          status=mask or "ok", value=None if mask else v[key]))
     return target, rows

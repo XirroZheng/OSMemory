@@ -58,7 +58,6 @@ def main(argv=None):
     for cmd in (once, timed):
         cmd.add_argument("--experiment", default="manual")
         cmd.add_argument("--store", type=Path)
-        cmd.add_argument("--memory-db", type=Path)
     once.add_argument("--format", choices=("snapshot","jsonl"), default="snapshot")
     once.add_argument("--trigger", default="manual")
     once.add_argument("--event-ref")
@@ -83,8 +82,6 @@ def main(argv=None):
             return int(bool(result["missing"] or result["issues"]))
         if args.command == "watch" or (args.command == "capture" and args.format == "snapshot"):
             return publish(args)
-        if getattr(args, "memory_db", None):
-            parser.error("--memory-db requires a snapshot")
         result = engine.execute(args.options)
         for record in result["records"]:
             print(json.dumps(record, allow_nan=False))
@@ -99,22 +96,17 @@ def main(argv=None):
 
 def publish(args):
     """Only persistence commands need the archive, index and scheduling modules."""
-    import sqlite3
-
     from snapshot.store import DEFAULT_STORE
     from .capture import save_and_report
 
     args.store = args.store or DEFAULT_STORE
-    try:
-        if args.command == "capture":
-            return save_and_report(args)
-        from .schedule import configure, watch
-        configure(args)
-        if args.continuous:
-            from .continuous import run
-            return run(args)
-        if args.min_free_mib is not None:
-            raise ValueError("--min-free-mib requires --continuous")
-        return watch(args, save_and_report)
-    except sqlite3.Error as exc:
-        raise ValueError(f"database error: {exc}") from exc
+    if args.command == "capture":
+        return save_and_report(args)
+    from .schedule import configure, watch
+    configure(args)
+    if args.continuous:
+        from .continuous import run
+        return run(args)
+    if args.min_free_mib is not None:
+        raise ValueError("--min-free-mib requires --continuous")
+    return watch(args, save_and_report)

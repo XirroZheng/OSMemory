@@ -2,19 +2,17 @@
 import argparse
 import json
 from pathlib import Path
-import sqlite3
 import sys
 
 from . import MemoryReader, manager, store
+from .retention import delete_experiment
 from snapshot.store import DEFAULT_STORE
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, default=store.DEFAULT_DB)
+    parser.add_argument("--store", type=Path, default=DEFAULT_STORE)
     cmds = parser.add_subparsers(dest="command", required=True)
-    add = cmds.add_parser("ingest", help="verify and index one or more snapshot directories")
-    add.add_argument("directories", type=Path, nargs="+")
     listing = cmds.add_parser("list", help="list snapshots by completion time")
     show = cmds.add_parser("show", help="read a verified manifest and its original records")
     show.add_argument("snapshot_id")
@@ -32,8 +30,8 @@ def main():
     context.add_argument("ids", nargs="+", metavar="PARAMETER", help="parameter IDs from the captured rows")
     for option in ("experiment", "host-id", "scope", "instance-id", "at"):
         context.add_argument("--" + option, required=True)
-    rebuild = cmds.add_parser("rebuild", help="replace this index from a snapshot archive")
-    sync = cmds.add_parser("sync", help="index newly published snapshots in an archive")
+    cmds.add_parser("rebuild", help="replace this index from a snapshot archive")
+    cmds.add_parser("sync", help="index newly published snapshots in an archive")
     versions = cmds.add_parser("versions", help="list retained versions in completion order, or resolve a point in time")
     versions.add_argument("--experiment", required=True)
     versions.add_argument("--host-id", required=True)
@@ -44,24 +42,23 @@ def main():
     changes.add_argument("parameter_id")
     retire = cmds.add_parser("retention", help="preview or apply retention to one experiment in an archive")
     retire.add_argument("--experiment", required=True)
-    retire.add_argument("--before", required=True, help="exclusive cutoff based on capture completion")
+    policy = retire.add_mutually_exclusive_group(required=True)
+    policy.add_argument("--before", help="exclusive cutoff based on capture completion")
+    policy.add_argument("--max-bytes", type=int, help="soft budget for compressed frames in this experiment")
     retire.add_argument("--keep-last", type=int, default=1, help="keep latest N per host plus boundary evidence, 0 applies a strict cutoff")
+    retire.add_argument("--protect", action="append", default=[], metavar="ID", help="preserve this snapshot")
     retire.add_argument("--apply", action="store_true", help="apply the policy to the current archive")
-    remove = cmds.add_parser("delete-experiment", help="delete one experiment's source snapshots and index rows")
+    remove = cmds.add_parser("delete-experiment", help="delete one experiment's snapshots and segment indexes")
     remove.add_argument("experiment")
-    for cmd in (rebuild, remove, sync, retire):
-        cmd.add_argument("--store", type=Path, default=DEFAULT_STORE, help="snapshot archive root")
     args = parser.parse_args()
-    reader = MemoryReader(args.db)
+    reader = MemoryReader(args.store)
     try:
-        if args.command == "ingest":
-            result = store.ingest(args.db, args.directories)
-        elif args.command == "show":
+        if args.command == "show":
             result = reader.get_snapshot(args.snapshot_id)
         elif args.command == "rebuild":
-            result = store.rebuild(args.db, args.store)
+            result = store.rebuild(args.store)
         elif args.command == "sync":
-            result = store.sync(args.db, args.store)
+            result = store.sync(args.store)
         elif args.command == "versions":
             result = reader.versions(args.experiment, args.host_id, at=args.at)
         elif args.command == "changes":
@@ -70,10 +67,11 @@ def main():
             result = reader.context_at(args.ids, experiment=args.experiment, host_id=args.host_id,
                                         scope=args.scope, instance_id=args.instance_id, at=args.at)
         elif args.command == "retention":
-            result = manager.retention(args.db, args.store, args.experiment, args.before,
-                                       keep_last=args.keep_last, apply=args.apply)
+            result = manager.retention(args.store, args.experiment, args.before,
+                                       keep_last=args.keep_last, protect=args.protect, max_bytes=args.max_bytes,
+                                       apply=args.apply)
         elif args.command == "delete-experiment":
-            result = store.delete_experiment(args.db, args.experiment, args.store)
+            result = delete_experiment(args.store, args.experiment)
         else:
             filters = dict(experiment=args.experiment, since=args.since, until=args.until)
             if args.command == "list":
@@ -82,7 +80,7 @@ def main():
                 result = reader.history(args.ids, scope=args.scope, host_id=args.host_id,
                                        boot_id=args.boot_id, instance_id=args.instance_id, **filters)
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(2, f"memory: {exc}\n")
 
 

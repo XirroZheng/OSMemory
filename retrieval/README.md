@@ -29,13 +29,13 @@ search_report(reader, query) / search(reader, query)
 
 ## 检索状态
 
-下面的 `database` 是现有索引路径，`current` 是调用方已有的 `model.Context`。示例从这份 Context 读取目标身份。请将实验名换成归档中的实验。
+下面的 `root` 是现有归档根目录，`current` 是调用方已有的 `model.Context`。示例从这份 Context 读取目标身份。请将实验名换成归档中的实验。
 
 ```python
 from memory import MemoryReader
 from retrieval import Change, Query, search
 
-reader = MemoryReader(database)
+reader = MemoryReader(root)
 quota = "linux.cgroup.cpu.max"
 stats = "linux.cgroup.cpu.stat"
 target = next(r["target"] for r in current["records"] if r["parameter_id"] == quota)
@@ -49,7 +49,7 @@ for hit in states:
     print(hit["frame"]["snapshot_id"], hit["ranking"])
 ```
 
-每个结果的 `frame.fields` 只包含本轮请求的字段。每个字段保留状态、原始 `observation` 和归档位置 `provenance`。L4 不把历史旧值当作该轮成功观测。
+每个结果的 `frame.fields` 只包含本轮请求的字段。每个字段保留状态、原始 `observation` 和归档引用 `provenance`。L4 不把历史旧值当作该轮成功观测。
 
 ## 检索变化
 

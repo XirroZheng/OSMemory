@@ -5,10 +5,7 @@
 /snapshot/runs/
 /experiment/runs/
 /runs/
-*.sqlite
-*.sqlite-*
-*.sqlite3
-*.sqlite3-*
+**/segments/
 *.db
 *.db-*
 *.jsonl

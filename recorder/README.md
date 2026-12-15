@@ -1,14 +1,14 @@
 # Recorder · 采集与归档命令行
 
-`python3 -B -m collection` 是统一入口。`collection/__main__.py` 只启动本程序。导入 L2 库不会加载调度器、SQLite 或快照存储。
+`python3 -B -m collection` 是统一入口。`collection/__main__.py` 只启动本程序。导入 L2 库不会加载调度器或快照存储。
 
 - `discover` 和 `read` 只调用 L2。无筛选条件时会使用所有默认可用来源。
-- `capture` 采一轮并调用 L3 写入快照。指定 `--memory-db` 时同时建索引。选择 `--format jsonl` 时只输出读数。
+- `capture` 采一轮并调用 L3 写入快照。`--store` 指定统一归档根目录，默认 `snapshot/runs/`。标准输出返回快照 ID。选择 `--format jsonl` 时只输出读数。
 - `watch` 读取计划，合并同刻到期的字段，安排每轮读取与发布。`--rounds` 限制轮数。`--continuous` 还管理单实例锁、磁盘预留和退出信号，在首次发布前调用 L3 同步索引。
 
 ## 长期运行
 
-从项目根目录使用 [long-term.toml](../collection/long-term.toml) 可以启动一份只读主机参数的采集计划。使用 TOML 配置需要 Python 3.11 及以上。下面的命令会持续写快照和 SQLite 索引，按 Ctrl+C 停止。
+从项目根目录使用 [long-term.toml](../collection/long-term.toml) 可以启动一份只读主机参数的采集计划。使用 TOML 配置需要 Python 3.11 及以上。下面的命令会持续追加快照并按块更新索引，按 Ctrl+C 停止。
 
 ```sh
 python3 -B -m collection watch --continuous --config collection/long-term.toml

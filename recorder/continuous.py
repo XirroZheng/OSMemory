@@ -3,7 +3,6 @@ from collections import Counter
 from contextlib import ExitStack
 import fcntl
 import hashlib
-from pathlib import Path
 import shutil
 import signal
 import sys
@@ -21,9 +20,7 @@ def run(args):
     if reserve < 0 or not args.experiment.strip():
         raise ValueError("continuous watch requires a nonnegative disk reserve and a nonempty experiment")
     archive = args.store.resolve()
-    database = Path(args.memory_db or store.DEFAULT_DB).resolve()
     archive.mkdir(parents=True, exist_ok=True)
-    database.parent.mkdir(parents=True, exist_ok=True)
     lock_name = hashlib.sha256(args.experiment.encode()).hexdigest()
     stopped = Event()
     with ExitStack() as stack:
@@ -42,27 +39,27 @@ def run(args):
 
         def publish(args, *, collection_info):
             nonlocal first
-            if any(shutil.disk_usage(path).free < reserve * 1024**2 for path in (archive, database.parent)):
+            if shutil.disk_usage(archive).free < reserve * 1024**2:
                 if not omitted:
                     print(f"watch paused: less than {reserve} MiB free", file=sys.stderr, flush=True)
                 omitted.update(collection_info["due_groups"])
                 omitted.update(collection_info["missed_ticks"])
                 return None  # No capture attempted. Keep startup groups pending.
             if first:
-                # Recover any file published just before a previous process exited.
-                store.sync(database, archive)
-                collection_info["previous_snapshot"] = manager.latest_version(database, args.experiment, host)
+                # Recover interrupted appends and checkpoint any remaining index tail.
+                store.sync(archive)
+                collection_info["previous_snapshot"] = manager.latest_version(archive, args.experiment, host)
             collection_info["continuous"] = True
             if omitted:
                 collection_info["omitted_low_space"] = dict(omitted)
                 print(f"watch resumed after low disk space: {dict(omitted)}", file=sys.stderr, flush=True)
-            path, manifest = capture(args, database=database, collection_info=collection_info)
+            sid, manifest = capture(args, collection_info=collection_info)
             counts = manifest["counts"]
             health = (manifest["status"], counts["failed"], counts["skipped"])
             group = tuple(collection_info["due_groups"])
             if first or normal_health.get(group) != health or omitted:
                 print(f"watch {args.experiment} {group}: {health[0]}, {counts['ok']}/{counts['records']} ok, "
-                      f"{counts['skipped']} skipped, {path}",
+                      f"{counts['skipped']} skipped, {sid}",
                       file=sys.stderr, flush=True)
             normal_health[group] = health
             omitted.clear()
