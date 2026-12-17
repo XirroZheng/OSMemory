@@ -23,7 +23,7 @@ from .measure import GRID, METRICS, OBJECTIVE, REF, config_id
 TRAIN = ("R1", "R2", "R3", "R4")
 TEST = ("R5", "R6")
 BASE = ("none", "winner", "top2", "cross", "cross_masked", "full")
-LIMIT = {"winner": 1, "top2": 2, "top3": 3, "cross": 2, "cross_masked": 2}
+LIMIT = {"winner": 1, "top2": 2, "top3": 3, "cross": 2, "common": 2}
 
 
 def rank(metrics):
@@ -83,14 +83,15 @@ def values(metrics, kernel):
 
 
 def prompt(task, profile, sources, mode, seed):
+    selection = mode.removesuffix("_masked")
     selected = (
         select(
             sources,
             target=task,
             sources=neighbors(profile, sources),
             rank=rank,
-            limit=LIMIT.get(mode, len(GRID)),
-            cross=mode in ("cross", "cross_masked"),
+            limit=LIMIT.get(selection, len(GRID)),
+            strategy=selection if selection in ("cross", "common") else "local",
         )
         if mode != "none"
         else {}
@@ -122,7 +123,7 @@ def prompt(task, profile, sources, mode, seed):
         labels=names,
         describe=lambda w: describe(sources[w]) + " GET/s",
         values=lambda metrics: values(metrics, mode == "kernel"),
-        mask="? ? ?" if mode in ("masked", "cross_masked") else None,
+        mask="? ? ?" if mode == "masked" or mode.endswith("_masked") else None,
     )
     lines.append(body)
     return "\n".join(lines), {v: k for k, v in names.items()}, trace
@@ -172,6 +173,25 @@ def checked(log, planned):
             raise ValueError("duplicate or changed decision, use a fresh round")
         results[key] = entry
     return results
+
+
+def check_model(entries, expected=None):
+    """Keep one request profile and one reported model across successful replies."""
+    reported = set()
+    for entry in entries:
+        profile = entry.get("requested_model"), entry.get("reasoning_effort")
+        if not profile[0] or "reasoning_effort" not in entry:
+            raise ValueError("missing model or reasoning effort")
+        if expected is None:
+            expected = profile
+        if profile != expected:
+            raise ValueError("model or reasoning effort changed, use a fresh round")
+        if "error" not in entry:
+            if not entry.get("model"):
+                raise ValueError("missing reported model")
+            reported.add(entry["model"])
+    if len(reported) > 1:
+        raise ValueError("mixed reported models, use a fresh round")
 
 
 def infer(client, p, timeout):
@@ -251,7 +271,10 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("--tasks", nargs="+", choices=TRAIN + TEST, default=TRAIN)
     parser.add_argument(
-        "--modes", nargs="+", choices=(*BASE, "top3", "masked", "kernel"), default=BASE
+        "--modes",
+        nargs="+",
+        choices=(*BASE, "top3", "masked", "kernel", "common", "common_masked"),
+        default=BASE,
     )
     parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23, 37])
     parser.add_argument("--timeout", type=int, default=180)
@@ -275,14 +298,10 @@ def main():
     choices = checked(read(outfile) if outfile.exists() else [], planned)
     timeouts = {k: planned[k] for k, p in choices.items() if p.get("error") == "timeout"}
     attempts = checked(read(retries) if retries.exists() else [], timeouts)
+    entries = (*choices.values(), *attempts.values())
     if a.action in ("infer", "retry"):
         client = ChatCompletions.from_profile()
-        for entry in (*choices.values(), *attempts.values()):
-            if (entry.get("requested_model"), entry.get("reasoning_effort")) != (
-                client.model,
-                client.reasoning_effort,
-            ):
-                raise ValueError("model or reasoning effort changed, use a fresh round")
+        check_model(entries, (client.model, client.reasoning_effort))
         target, todo, done = (
             (outfile, planned, choices) if a.action == "infer" else (retries, timeouts, attempts)
         )
@@ -296,6 +315,7 @@ def main():
                 )
         return
 
+    check_model(entries)
     if choices.keys() != planned.keys():
         raise ValueError("decision log is incomplete")
     tables = {}
@@ -319,12 +339,16 @@ def main():
 def paired_results(scores):
     """Compare the same workload and permutation. Only feasible pairs have a latency comparison."""
     index = {job(p): p for p in scores}
-    for control in ("top2", "cross_masked"):
+    for method, control in (
+        ("cross", "top2"),
+        ("cross", "cross_masked"),
+        ("common", "common_masked"),
+    ):
         for task in sorted({p["task"] for p in scores}):
             pairs = [
                 (p, index[task, control, seed])
                 for (w, mode, seed), p in index.items()
-                if w == task and mode == "cross" and (task, control, seed) in index
+                if w == task and mode == method and (task, control, seed) in index
             ]
             if not pairs:
                 continue
@@ -333,7 +357,7 @@ def paired_results(scores):
                 "task": task,
                 "control": control,
                 "pairs": len(pairs),
-                "cross_feasible": sum(p["feasible"] for p, _ in pairs),
+                f"{method}_feasible": sum(p["feasible"] for p, _ in pairs),
                 "control_feasible": sum(q["feasible"] for _, q in pairs),
                 "wins": sum(d < 0 for d in delta),
                 "ties": delta.count(0),

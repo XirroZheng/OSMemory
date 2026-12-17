@@ -127,6 +127,51 @@ class BlindTest(TestCase):
             for e in cross["evidence"]:
                 self.assertEqual(len(e["snapshots"]), 3)
 
+    def test_common_hides_only_shared_nonwinner_and_ignores_target(self):
+        def draw():
+            return {
+                p["mode"]: p for p in plans(self.data, ["R2"], ["common", "common_masked"], [23])
+            }
+
+        items = draw()
+        self.grid = [r for r in self.grid if r["workload"] != "R2"]
+        self.assertEqual(items, draw())
+        full, masked = items["common"], items["common_masked"]
+        self.assertEqual(len(full["evidence"]), 6)
+        champs = {e["config"] for e in full["evidence"] if e["winner"]}
+        other = {e["config"] for e in full["evidence"] if not e["winner"]}
+        self.assertEqual(len(other), 1)
+        self.assertFalse(other & champs)
+        self.assertEqual(
+            masked["evidence"],
+            [dict(e, hidden=not e["winner"]) for e in full["evidence"]],
+        )
+        self.assertEqual(masked["mapping"], full["mapping"])
+        changes = [
+            (a, b)
+            for a, b in zip(full["prompt"].splitlines(), masked["prompt"].splitlines(), strict=True)
+            if a != b
+        ]
+        self.assertEqual(len(changes), 3)
+        for a, b in changes:
+            self.assertEqual(b, a[0] + " ? ? ?")
+
+    def test_offline_profile_check_includes_retries(self):
+        initial = {"requested_model": "m", "reasoning_effort": "high", "model": "m-1"}
+        decision.check_model([initial, dict(initial, error="timeout", model="m"), initial])
+        for bad in (
+            dict(initial, requested_model="other"),
+            dict(initial, model="m-2"),
+            dict(initial, model=None),
+            dict(initial, reasoning_effort=None),
+            {},
+            {"requested_model": "m"},
+        ):
+            with self.assertRaises(ValueError):
+                decision.check_model([initial, bad])
+        with self.assertRaises(ValueError):
+            decision.check_model([initial], ("m", "low"))
+
     def test_matching_prompts_have_independent_jobs_and_verified_provenance(self):
         for r in self.grid:
             r["p99"] = r["config"] + 1
@@ -176,6 +221,17 @@ class BlindTest(TestCase):
                 }
             ],
         )
+
+    def test_common_comparison_uses_its_own_control(self):
+        item = {"task": "R6", "seed": 11, "feasible": 1, "fallback": 0}
+        scores = [
+            dict(item, mode="common", p99=2),
+            dict(item, mode="common_masked", p99=3),
+            dict(item, mode="cross", p99=4),
+        ]
+        [result] = decision.paired_results(scores)
+        self.assertEqual(result["control"], "common_masked")
+        self.assertEqual((result["common_feasible"], result["wins"]), (1, 1))
 
     def test_timeout_and_infeasible_choices(self):
         item = {"config": None, "seed": 11, "mode": "winner", "task": "R1", "seconds": 270}

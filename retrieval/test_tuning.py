@@ -73,14 +73,14 @@ def table(scores):
     return {key: Evidence({"loss": loss}, ()) for key, loss in scores.items()}
 
 
-def choose(tables, sources, *, limit=2, cross=True):
+def choose(tables, sources, *, limit=2, strategy="cross"):
     return select(
         tables,
         target="T",
         sources=sources,
         rank=itemgetter("loss"),
         limit=limit,
-        cross=cross,
+        strategy=strategy,
     )
 
 
@@ -96,7 +96,7 @@ class SelectionTests(TestCase):
         self.assertEqual(list(selected["A"]), [1, 4])
         self.assertIs(selected["A"][4], tables["A"][4])
         self.assertEqual(list(choose(tables, ["B", "C", "A"])["A"]), [1, 3])
-        top2 = choose(tables, ["C", "B", "A"], cross=False)
+        top2 = choose(tables, ["C", "B", "A"], strategy="local")
         self.assertEqual(list(top2["A"]), [1, 2])
         for workload in tables:
             self.assertEqual(len(selected[workload]), len(top2[workload]))
@@ -114,6 +114,28 @@ class SelectionTests(TestCase):
         for limit in (1, 2, 4):
             single = choose({"A": tables["A"]}, ["A"], limit=limit)
             self.assertEqual(list(single["A"]), [1, 2, 3][:limit])
+
+    def test_common_nonwinner_uses_worst_rank_then_sum_and_id(self):
+        tables = {
+            "A": table({0: 1, 1: 2, 2: 3, 3: 4, 4: 5}),
+            "B": table({4: 1, 2: 2, 3: 3, 0: 4, 1: 5}),
+            "C": table({4: 1, 1: 2, 3: 3, 2: 4, 0: 5}),
+        }
+        for order in (["A", "B", "C"], ["C", "A", "B"]):
+            selected = choose(tables, order, strategy="common", limit=4)
+            for w in order:
+                self.assertEqual(list(selected[w]), [0 if w == "A" else 4, 2, 3, 1])
+                self.assertIs(selected[w][2], tables[w][2])
+        # Tied worst ranks and sums are resolved by configuration ID.
+        x = {"A": table({0: 1, 1: 2, 2: 3}), "B": table({0: 1, 2: 2, 1: 3})}
+        self.assertEqual(list(choose(x, x, strategy="common")["A"]), [0, 1])
+
+    def test_common_rejects_missing_or_winning_candidates(self):
+        tables = {"A": table({1: 1, 2: 2, 3: 3}), "B": table({2: 1, 1: 2, 4: 3})}
+        with self.assertRaisesRegex(ValueError, "insufficient shared"):
+            choose(tables, tables, strategy="common")
+        with self.assertRaisesRegex(ValueError, "unknown selection"):
+            choose(tables, tables, strategy="other")
 
     def test_invalid_sources_or_budget(self):
         tables = {"A": table({1: 3})}
