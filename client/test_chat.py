@@ -1,12 +1,13 @@
 """Model settings and tool continuations, without network access."""
 
 import json
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from .chat import ChatCompletions
+from .chat import ChatCompletions, ModelError, _stream_text
 from .configure import _paths, _write
 from .run import _turn
 
@@ -37,6 +38,64 @@ class ChatTests(TestCase):
             request = self.request(path)
             self.assertNotIn("reasoning_effort", request)
             self.assertNotIn("reasoning", request)
+
+    def test_stream_keeps_only_final_text_and_usage(self):
+        client = ChatCompletions(
+            url="https://example.org/v1/chat/completions",
+            model="m",
+            api_key="fixture",
+            reasoning_effort="high",
+        )
+        events = [
+            {"model": "m-1", "choices": [{"delta": {"reasoning_content": "private"}}]},
+            {"model": "m-1", "choices": [{"delta": {"content": "A"}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 9}},
+        ]
+        data = (
+            b": keepalive\n\n"
+            + b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
+            + b"data: [DONE]\n"
+        )
+        with patch("client.chat.HTTPSConnection") as https:
+            response = https.return_value.getresponse.return_value
+            response.status = 200
+            response.readline.side_effect = BytesIO(data).readline
+            result = client.complete([], [], timeout=10, stream=True)
+            sent = json.loads(https.return_value.request.call_args.kwargs["body"])
+        self.assertTrue(sent["stream"] and sent["stream_options"]["include_usage"])
+        self.assertEqual(sent["reasoning_effort"], "high")
+        self.assertEqual(
+            result["choices"], [{"message": {"content": "A"}, "finish_reason": "stop"}]
+        )
+        self.assertEqual(result["model"], "m-1")
+        self.assertEqual(result["usage"], {"prompt_tokens": 9})
+
+    def test_stream_rejects_truncation_or_invalid_events(self):
+        first = b'data: {"model":"x","choices":[{"index":0,"delta":{"content":"A"}}]}\n'
+        end = b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n'
+        done = b"data: [DONE]\n"
+        for line in (
+            b"",
+            end,
+            done,
+            b'data: {"model":"y"}\n',
+            b'data: {"error":{}}\n',
+            b'data: {"choices":[{"index":1}]}\n',
+            b'data: {"usage":42}\n',
+            b"data: " + b"x" * 1048576,
+        ):
+            with self.assertRaises(ModelError):
+                _stream_text(BytesIO(first + line))
+        self.assertEqual(_stream_text(BytesIO(first + end + done))["usage"], {})
+
+    def test_text_stream_cannot_accept_tools_or_responses(self):
+        for path, tools in (("chat/completions", [{"name": "example"}]), ("responses", [])):
+            client = ChatCompletions(
+                url="https://example.org/v1/" + path, model="m", api_key="fixture"
+            )
+            with self.assertRaises(ValueError):
+                client.complete([], tools, timeout=10, stream=True)
 
     def test_profile(self):
         home = self.enterContext(TemporaryDirectory())

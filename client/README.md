@@ -4,12 +4,14 @@
 
 ## 连接服务
 
-服务商需要支持非流式请求、Bearer 密钥鉴权和函数工具调用。客户端保留 `ChatCompletions.from_profile()` 和 `from_env()` 两个入口，按完整 URL 选择协议，不会自动更换服务地址。
+工具调用需要服务商支持非流式请求、Bearer 密钥鉴权和函数工具调用。客户端保留 `ChatCompletions.from_profile()` 和 `from_env()` 两个入口，按完整 URL 选择协议，不会自动更换服务地址。
 
 - 以 `/responses` 结尾时使用 [Responses 格式](https://docs.modelstudio.console.alibabacloud.com/en/model-studio/qwen-api-via-openai-responses)。客户端设置 `store=false`，在本次问答内将历史工具调用和结果按 `call_id` 配对回传，不依赖服务端保存的上一轮 ID。用量中的输入和输出 token 分别归入 `prompt_tokens` 和 `completion_tokens`。
 - 其他地址沿用 [Chat Completions 格式](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)，使用 `messages`、`tool_calls` 和 `tool_call_id`。
 
-两种协议复用同一个工具目录、访问权限和预算。仅使用文本消息和本地函数工具，不支持模型服务内置的远程工具或流式响应。
+两种协议复用同一个工具目录、访问权限和预算。仅使用文本消息和本地函数工具，不支持服务端内置的远程工具。
+
+无工具的 Chat Completions 文本请求可传入 `stream=True`。客户端读取单个选择的最终文本、结束原因、模型名及服务端上报的用量，丢弃推理片段。未收到结束标记或结束原因的响应视为不完整。超时参数限制单次网络等待时间，持续有数据时总耗时可以更长。工具调用和 Responses 仍使用非流式请求。
 
 ### Linux 与 WSL 长期实验配置
 

@@ -1,7 +1,7 @@
-"""Small, non-streaming Chat Completions and Responses transport. No global credentials or request logs."""
-from http.client import HTTPConnection, HTTPSConnection, HTTPException
+"""Small Chat Completions and Responses transport. No global credentials or request logs."""
 import json
 import os
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.parse import urlsplit
 
 from . import responses
@@ -11,6 +11,58 @@ class ModelError(Exception):
     def __init__(self, code, status=None):
         super().__init__(code)
         self.status = status
+
+
+def _stream_text(response):
+    """Collect one plain-text Chat Completion. Ignore reasoning deltas."""
+    parts, model, finish, usage = [], None, None, {}
+    remaining = 32 * 1024 * 1024
+    while True:
+        line = response.readline(min(remaining, 1024 * 1024) + 1)
+        if not line:
+            raise ModelError("incomplete_stream")
+        remaining -= len(line)
+        if remaining < 0 or len(line) > 1024 * 1024:
+            raise ModelError("model_response_too_large")
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            if not model or finish is None:
+                raise ModelError("incomplete_stream")
+            choice = {"message": {"content": "".join(parts)}, "finish_reason": finish}
+            return {"model": model, "choices": [choice], "usage": usage}
+        event = json.loads(data)
+        if not isinstance(event, dict) or "error" in event:
+            raise ModelError("invalid_response")
+        if name := event.get("model"):
+            if not isinstance(name, str) or model not in (None, name):
+                raise ModelError("invalid_response")
+            model = name
+        if event.get("usage") is not None:
+            usage = event["usage"]
+            if not isinstance(usage, dict):
+                raise ModelError("invalid_response")
+        choices = event.get("choices", [])
+        if not isinstance(choices, list) or len(choices) > 1:
+            raise ModelError("invalid_response")
+        if not choices:
+            continue
+        item = choices[0]
+        if not isinstance(item, dict) or item.get("index", 0) != 0:
+            raise ModelError("invalid_response")
+        delta = item.get("delta", {})
+        if not isinstance(delta, dict) or delta.get("tool_calls"):
+            raise ModelError("invalid_response")
+        content = delta.get("content")
+        if content is not None:
+            if not isinstance(content, str) or (finish is not None and content):
+                raise ModelError("invalid_response")
+            parts.append(content)
+        if reason := item.get("finish_reason"):
+            if not isinstance(reason, str) or finish not in (None, reason):
+                raise ModelError("invalid_response")
+            finish = reason
 
 
 class ChatCompletions:
@@ -46,9 +98,13 @@ class ChatCompletions:
         return cls(url=url, model=default_model if model is None else model,
                    api_key=key, reasoning_effort=effort)
 
-    def complete(self, messages, definitions, *, timeout):
+    def complete(self, messages, definitions, *, timeout, stream=False):
         use_responses = self._endpoint.path.rstrip("/").endswith("/responses")
-        request = {"model": self.model, "stream": False}
+        if stream and (use_responses or definitions):
+            raise ValueError("streaming requires a text-only Chat Completions request")
+        request = {"model": self.model, "stream": stream}
+        if stream:
+            request["stream_options"] = {"include_usage": True}
         if use_responses:
             request.update(responses.request_fields(messages, definitions))
             if self.reasoning_effort is not None:
@@ -69,6 +125,8 @@ class ChatCompletions:
             response = conn.getresponse()
             if response.status != 200:
                 raise ModelError("http_error", response.status)
+            if stream:
+                return _stream_text(response)
             max_size = 2 * 1024 * 1024
             payload = response.read(max_size + 1)
             if len(payload) > max_size:

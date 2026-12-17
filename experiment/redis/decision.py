@@ -179,13 +179,13 @@ def check_model(entries, expected=None):
     """Keep one request profile and one reported model across successful replies."""
     reported = set()
     for entry in entries:
-        profile = entry.get("requested_model"), entry.get("reasoning_effort")
-        if not profile[0] or "reasoning_effort" not in entry:
-            raise ValueError("missing model or reasoning effort")
+        profile = entry.get("requested_model"), entry.get("reasoning_effort"), entry.get("stream")
+        if not profile[0] or "reasoning_effort" not in entry or type(profile[2]) is not bool:
+            raise ValueError("missing model, reasoning effort or transport")
         if expected is None:
             expected = profile
         if profile != expected:
-            raise ValueError("model or reasoning effort changed, use a fresh round")
+            raise ValueError("model, reasoning effort or transport changed, use a fresh round")
         if "error" not in entry:
             if not entry.get("model"):
                 raise ValueError("missing reported model")
@@ -194,18 +194,21 @@ def check_model(entries, expected=None):
         raise ValueError("mixed reported models, use a fresh round")
 
 
-def infer(client, p, timeout):
+def infer(client, p, timeout, *, stream):
     start = time.monotonic()
     p = dict(
         p,
         started=datetime.now(UTC).isoformat(),
         requested_model=client.model,
+        stream=stream,
         reasoning_effort=client.reasoning_effort,
         model=client.model,
         config=None,
     )
     try:
-        reply = client.complete([{"role": "user", "content": p["prompt"]}], [], timeout=timeout)
+        reply = client.complete(
+            [{"role": "user", "content": p["prompt"]}], [], timeout=timeout, stream=stream
+        )
         choice = reply["choices"][0]
         raw = choice["message"]["content"] or ""
         p.update(
@@ -277,6 +280,7 @@ def main():
         default=BASE,
     )
     parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23, 37])
+    parser.add_argument("--stream", action="store_true")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--round", default="v21")
     parser.add_argument("--workers", type=int, default=2)
@@ -301,13 +305,14 @@ def main():
     entries = (*choices.values(), *attempts.values())
     if a.action in ("infer", "retry"):
         client = ChatCompletions.from_profile()
-        check_model(entries, (client.model, client.reasoning_effort))
+        check_model(entries, (client.model, client.reasoning_effort, a.stream))
         target, todo, done = (
             (outfile, planned, choices) if a.action == "infer" else (retries, timeouts, attempts)
         )
         with target.open("a") as f, ThreadPoolExecutor(a.workers) as pool:
             for p in pool.map(
-                lambda p: infer(client, p, a.timeout), [p for k, p in todo.items() if k not in done]
+                lambda p: infer(client, p, a.timeout, stream=a.stream),
+                [p for k, p in todo.items() if k not in done],
             ):
                 print(json.dumps(p), file=f, flush=True)
                 print(

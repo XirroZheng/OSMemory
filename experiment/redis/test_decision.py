@@ -157,12 +157,13 @@ class BlindTest(TestCase):
             self.assertEqual(b, a[0] + " ? ? ?")
 
     def test_offline_profile_check_includes_retries(self):
-        initial = {"requested_model": "m", "reasoning_effort": "high", "model": "m-1"}
+        initial = {"requested_model": "m", "reasoning_effort": "high", "model": "m-1", "stream": True}
         decision.check_model([initial, dict(initial, error="timeout", model="m"), initial])
         for bad in (
             dict(initial, requested_model="other"),
             dict(initial, model="m-2"),
             dict(initial, model=None),
+            dict(initial, stream=False),
             dict(initial, reasoning_effort=None),
             {},
             {"requested_model": "m"},
@@ -170,7 +171,7 @@ class BlindTest(TestCase):
             with self.assertRaises(ValueError):
                 decision.check_model([initial, bad])
         with self.assertRaises(ValueError):
-            decision.check_model([initial], ("m", "low"))
+            decision.check_model([initial], ("m", "low", True))
 
     def test_matching_prompts_have_independent_jobs_and_verified_provenance(self):
         for r in self.grid:
