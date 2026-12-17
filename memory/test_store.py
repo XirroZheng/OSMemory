@@ -73,6 +73,20 @@ class IndexTests(TestCase):
         self.assertEqual(rows[1]["provenance"]["field"],"skipped")
         self.assertEqual(rows[2]["provenance"]["field"],"selection")
 
+    def test_missing_prefix_field_does_not_depend_on_other_matches(self):
+        self.options = Options(sources=("sysctl",), include_prefixes=("linux.num",),
+                               exclude_prefixes=("linux.num_excluded",))
+        first, _ = self.capture()
+        (self.src / "number").unlink()
+        second, _ = self.capture()
+        for key, status in (("linux.num_missing", "not_discovered"),
+                            ("linux.num_excluded", "not_requested"), ("linux.other", "not_requested")):
+            rows = store.history(self.archive, key)
+            self.assertEqual([r["status"] for r in rows], [status, status])
+        change = manager.changes(self.archive, first, second, self.key)
+        self.assertEqual(change["after_coverage"]["gap"], "not_discovered")
+        self.assertIsNone(change["after_coverage"]["requested"])
+
     def test_mixed_sources_same_system_context(self):
         self.options=Options((self.key,"os.meminfo.MemAvailable","os.meminfo.MemFree"))
         path,m=self.capture()

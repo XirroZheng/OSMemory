@@ -43,11 +43,11 @@ def _check_targets(context):
             if target["scope"] != "cgroup" or target["instance_id"] not in expected:
                 raise ValueError("observation outside selected cgroups")
             observed[key].add(target["instance_id"])
-    # Expanded prefixes don't distinguish explicit keys from heterogeneous discovered fields.
-    if not selectors.get("include_prefixes"):
-        for key in observed.keys() & selection["resolved_ids"].keys():
-            if observed[key] != expected:
-                raise ValueError(f"incomplete cgroup target coverage: {key}")
+    if selectors.get("cgroup_fields_per_target"):
+        return
+    for key in observed.keys() & selection["resolved_ids"].keys():
+        if observed[key] != expected:
+            raise ValueError(f"incomplete cgroup target coverage: {key}")
 
 
 def utc(text):

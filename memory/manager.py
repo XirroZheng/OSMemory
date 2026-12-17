@@ -25,9 +25,9 @@ def _version(row):
     return dict(store.summary(row), snapshot_digest=row["snapshot_digest"])
 
 
-def _latest(journal, experiment, host_id, cutoff=None):
+def _latest(journal, experiment, host_id, cutoff=None, *, boot_id=None):
     model.check_ids(experiment, host_id)
-    segments = index.segments(journal, experiment=experiment, host_id=host_id)
+    segments = index.segments(journal, experiment=experiment, host_id=host_id, boot_id=boot_id)
     for group in reversed(list(index.groups(segments))):
         if cutoff is not None and group[0]["low"] > cutoff:
             continue
@@ -147,18 +147,18 @@ def _contexts(journal, anchors, keys, scope, instance, *, cutoff=None):
     return results
 
 
-def context_at(root, parameter_ids, *, experiment, host_id, scope, instance_id, at, anchor_id=None):
+def context_at(root, parameter_ids, *, experiment, host_id, scope, instance_id, at, anchor_id=None, boot_id=None):
     cutoff = index.utc(at)
     model.check_ids(experiment, host_id, scope, instance_id)
     keys = model.parameter_ids(parameter_ids)
     with log.open_log(root) as journal:
         if anchor_id is None:
-            row = _latest(journal, experiment, host_id, cutoff)
+            row = _latest(journal, experiment, host_id, cutoff, boot_id=boot_id)
             if row is None:
                 return _result(experiment, host_id, scope, instance_id, cutoff, keys)
             anchor_id = row["snapshot_id"]
         else:
-            row = index.lookup(journal, [anchor_id], experiment=experiment, host_id=host_id)[anchor_id]
+            row = index.lookup(journal, [anchor_id], experiment=experiment, host_id=host_id, boot_id=boot_id)[anchor_id]
             if row["finished_at"] != cutoff:
                 raise ValueError(f"snapshot is unavailable at this point: {anchor_id}")
         return _contexts(journal, {anchor_id: row}, keys, scope, instance_id, cutoff=cutoff)[anchor_id]

@@ -86,7 +86,7 @@ def run(root, args):
         raise ValueError("dataset changed since the offline audit")
     if not all(row["metrics"][k] for row in audit["scores"]
                for k in ("context_ok", "changes_ok", "window_changes_ok")):
-        raise ValueError("offline L3 or SQL consistency check failed; inspect offline.json")
+        raise ValueError("offline L3 or L4 consistency check failed; inspect offline.json")
     version = code_hash()
     if data["code_hash"] != version:
         print("Warning: runner source changed since capture. Recording both hashes.", file=sys.stderr)

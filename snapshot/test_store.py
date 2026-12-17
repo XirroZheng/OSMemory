@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from collection import engine, read
+from collection import engine, prepare, read
 from collection.providers import linux
 from . import log, store
 
@@ -32,6 +32,26 @@ class ArchiveTests(TestCase):
         self.assertEqual(m["selection"]["discovered_ids"],["linux.new_param"])
         self.assertEqual(rows[0]["value"],"max 100000")
         self.assertEqual(rows[0]["source"],{"reader":"sysctl","locator":str(self.root/"new_param")})
+
+    def test_heterogeneous_cgroups_round_trip_after_name_discovery(self):
+        paths = [self.root / name for name in ("front", "back")]
+        for path in paths:
+            path.mkdir()
+            (path / "cpu.stat").write_text("usage_usec 1\n")
+        (paths[0] / "cpu.max").write_text("max 100000\n")
+
+        def bind(path, stack, *, mounts):
+            return linux.targets.Directory(path, path, {"path": path.name}, path.name)
+
+        self.enterContext(patch.object(linux.targets, "find_cgroup", bind))
+        self.enterContext(patch.object(linux.targets, "cgroup_mounts", return_value=[]))
+        for prefixes, status in (((), "complete"), (("linux.cgroup.cpu.",), "partial")):
+            read_round = prepare(cgroups=paths, discovery="once", include_prefixes=prefixes, sources=("cgroup",))
+            for _ in range(2):
+                context = read_round()
+                sid, _ = store.save(context, store=self.archive)
+                self.assertEqual(context["status"], status)
+                self.assertEqual(store.load_context(sid, store=self.archive)[1], context)
 
     def test_checksum(self):
         path = next((self.archive / "segments").glob("*.seg"))

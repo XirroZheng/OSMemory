@@ -103,6 +103,34 @@ class DiscoveryTests(TestCase):
         self.assertEqual(result["skipped"][0]["scope"],"cgroup")
         self.assertIn("cgroup",result["issues"])
 
+    def test_cgroup_coverage_across_discovery_rounds(self):
+        groups = []
+        for name in ("front", "back"):
+            path = self.root / name
+            path.mkdir()
+            (path / "cpu.stat").write_text("usage_usec 1\n")
+            groups.append(linux.targets.Directory(path, path, {"path": name}, name))
+        (groups[0].path / "cpu.max").write_text("max 100000\n")
+        (groups[0].path / "memory.current").write_text("42\n")
+        self.enterContext(patch.object(linux.cgroups, "select", return_value=groups))
+        for mode in ("periodic", "once"):
+            scoped = prepare(sources=["cgroup"], discovery=mode, include_prefixes=["linux.cgroup.cpu."])
+            dynamic = prepare(sources=["cgroup"], discovery=mode)
+            for i in range(2):
+                with self.subTest(mode=mode, tick=i):
+                    context = scoped()
+                    self.assertEqual(context["status"], "partial")
+                    self.assertEqual({(r["target"]["instance_id"], r["parameter_id"]): r["status"]
+                                      for r in context["records"]}, {
+                        ("front", "linux.cgroup.cpu.stat"): "ok",
+                        ("back", "linux.cgroup.cpu.stat"): "ok",
+                        ("front", "linux.cgroup.cpu.max"): "ok",
+                        ("back", "linux.cgroup.cpu.max"): "read_error",
+                    })
+                    context = dynamic()
+                    self.assertEqual(context["status"], "complete")
+                    self.assertEqual(len(context["records"]), 4)
+
     def test_dynamic_ring_fields(self):
         with patch.object(linux,"ring_fields",return_value={"future":7,"rx":8}) as calls:
             sample = read(sources=["ethtool"])

@@ -202,10 +202,13 @@ def cgroup_files(r, describe):
               directory=cg, display=cg.path, keys=keys)
     if describe or len(groups) < 2:
         return
-    # A skipped ID applies to the entire round. Report a missing field on
-    # one bound instance independently of successful reads from its peers.
-    for key in keys & r.entries.keys():
-        _, readers = r.entries[key]
+    # A frozen list of dynamically discovered names is not a uniform field request.
+    if not (r.explicit or r.options.include_prefixes):
+        r.target_selectors["cgroup_fields_per_target"] = True
+        return
+    for key, (scope, readers) in r.entries.items():
+        if scope != "cgroup":
+            continue
         for cg in groups:
             if cg.identity not in readers:
                 source = model.source("cgroup", cg.path / key.removeprefix("linux.cgroup."))

@@ -71,7 +71,6 @@ class _Request:
     def __init__(self, session, target, reply):
         self.session, self.target, self.reply = session, target, reply
         self.archive = session.archive
-        self.stream = pick(target, "experiment", "host_id", "scope", "instance_id")
 
     def fields(self, ids):
         require(isinstance(ids, (list, tuple)))
@@ -174,7 +173,7 @@ class _Request:
         if anchor_id is not None:
             model.check_ids(anchor_id)
         with archive_read():
-            context = self.archive.reader.context_at(ids, **self.stream, at=at, anchor_id=anchor_id)
+            context = self.archive.reader.context_at(ids, **self.target, at=at, anchor_id=anchor_id)
         anchor = context["anchor"]
         if anchor is not None:
             require(self.archive.visible(anchor["finished_at"])

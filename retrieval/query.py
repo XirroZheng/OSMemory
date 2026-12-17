@@ -87,7 +87,6 @@ class Query:
             if self.host_id != observer["host_id"] or self.boot_id not in (None, observer["boot_id"]):
                 raise ValueError("reference must belong to the requested host and boot")
             object.__setattr__(self, "boot_id", observer["boot_id"])
-            object.__setattr__(self, "until", self.reference_end(self.reference["finished_at"]))
         model.time_bounds(self.since, self.until)
 
     def reference_end(self, finished_at):

@@ -31,10 +31,14 @@ def _observations(left, right):
     return {"counts": counts, "items": items}
 
 
-def gap_status(manifest):
-    """Interpret absence only inside this round's selection, never as global disappearance."""
+def gap_status(manifest, key):
+    """Prefix scope applies even when discovery expanded to zero or unrelated names."""
     selection = manifest["selection"]
-    if selection["mode"] == "explicit":
+    selectors = selection["selectors"]
+    prefixes = tuple(selectors.get("include_prefixes", ()))
+    if key.startswith(tuple(selectors.get("exclude_prefixes", ()))):
+        return "not_requested"
+    if not key.startswith(prefixes) and (prefixes or selection["mode"] == "explicit"):
         return "not_requested"
     return "discovery_incomplete" if manifest["issues"] else "not_discovered"
 
@@ -60,13 +64,12 @@ class SelectionView:
 def coverage(manifest, key, rows):
     selection = SelectionView(manifest).for_key(key)
     skipped = [item for item in manifest["skipped"] if item["parameter_id"] == key]
-    requested = None
-    if selection["mode"] == "explicit":
-        requested = bool(selection["requested_as"])
-    elif selection["discovered"]:
-        requested = True
+    gap = None if rows or skipped else gap_status(manifest, key)
+    requested = True if selection["requested_as"] or selection["discovered"] else None
+    if gap == "not_requested":
+        requested = False
     return {"requested": requested, "selection": selection, "observations": len(rows), "skipped": skipped,
-            "gap": None if rows or skipped else gap_status(manifest),
+            "gap": gap,
             "snapshot_status": manifest["status"], "issues": manifest["issues"]}
 
 
@@ -101,8 +104,8 @@ def compare(before, after, left, right, parameter_id=None):
     keys = {parameter_id} if parameter_id is not None else a.keys() | b.keys()
     changes = []
     for key in sorted(keys):
-        old = a.get(key, {"status": gap_status(before)})
-        new = b.get(key, {"status": gap_status(after)})
+        old = a.get(key) or {"status": gap_status(before, key)}
+        new = b.get(key) or {"status": gap_status(after, key)}
         targets_changed = old_targets.get(key) != new_targets.get(key)
         if old != new or targets_changed:
             changes.append({"parameter_id": key, "before": old, "after": new,

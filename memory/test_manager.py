@@ -94,6 +94,19 @@ class ManagerTests(TestCase):
         self.assertIsNone(field("example-cgroup-a", 3)["last_success"])
         self.assertEqual(field("example-cgroup-a", 3)["latest_attempt"]["status"], "skipped")
 
+    def test_context_at_selects_anchor_within_requested_boot(self):
+        boot = "00000000-0000-4000-8000-000000000001"
+        old = self.capture(1, boot=boot)
+        new = self.capture(2, boot="00000000-0000-4000-8000-000000000002")
+        args = dict(experiment="test", host_id="a", scope="cgroup", instance_id="example-cgroup-a",
+                    at="2026-12-01T00:00:02Z")
+        self.assertEqual(manager.context_at(self.root, self.key, **args)["anchor"]["snapshot_id"], new)
+        selected = manager.context_at(self.root, self.key, **args, boot_id=boot)
+        self.assertEqual(selected["anchor"]["snapshot_id"], old)
+        self.assertEqual(selected["fields"][self.key]["last_success"]["age_seconds"], 1)
+        with self.assertRaisesRegex(ValueError, "snapshot unavailable"):
+            manager.context_at(self.root, self.key, **args, boot_id=boot, anchor_id=new)
+
     def test_no_history_outside_target_or_before_first_sample(self):
         path = self.capture(1)
         self.assertFalse(store.history(self.root, self.key, instance_id="other"))
@@ -147,6 +160,53 @@ class ManagerTests(TestCase):
         self.assertFalse(list((self.root / "segments").glob("*.idx")))
         self.assertEqual([r["snapshot_id"] for r in policy["candidates"]],[first])
         self.assertEqual([r["snapshot_id"] for r in policy["retained"]],[boundary])
+
+    def test_retention_preserves_observations_crossing_the_cutoff(self):
+        old = self.capture(0)
+        late = self.capture(1, quota=500000, observed_at="2026-12-01T00:00:05Z")
+        self.capture(2)
+        self.capture(6, skip_key="linux.cgroup.cpu.weight")
+        cutoff = "2026-12-01T00:00:03Z"
+        target = dict(experiment="test", host_id="a", scope="cgroup", instance_id="example-cgroup-a")
+
+        def evidence():
+            return [manager.context_at(self.root, self.key, at=f"2026-12-01T00:00:0{i}Z", **target)
+                    for i in (3, 5, 6)]
+
+        expected = evidence()
+        self.assertEqual(expected[-1]["fields"][self.key]["last_success"]["snapshot_id"], late)
+        plan = manager.retention(self.root, "test", cutoff, apply=True)
+        self.assertEqual([r["snapshot_id"] for r in plan["candidates"]], [old])
+        self.assertEqual(evidence(), expected)
+        strict = manager.retention(self.root, "test", cutoff, keep_last=0)
+        self.assertIn(late, {r["snapshot_id"] for r in strict["candidates"]})
+
+    def test_retention_keeps_separate_baselines_for_overlapping_boots(self):
+        # Clock adjustments may interleave completion times from different boots.
+        earlier = self.capture(1, quota=100000)
+        late = self.capture(2, observed_at="2026-12-01T00:00:05Z",
+                            boot="00000000-0000-4000-8000-000000000002")
+        self.capture(3, boot="00000000-0000-4000-8000-000000000003")
+        self.capture(6, skip_key="linux.cgroup.cpu.weight")
+        cutoff = "2026-12-01T00:00:04Z"
+        target = dict(experiment="test", host_id="a", scope="cgroup", instance_id="example-cgroup-a")
+        manager.retention(self.root, "test", cutoff, apply=True)
+        rows = store.history(self.root, self.key, since=cutoff, **target)
+        self.assertEqual([r["snapshot_id"] for r in rows], [late])
+        result = manager.context_at(self.root, self.key, at="2026-12-01T00:00:06Z", **target)
+        self.assertEqual(result["fields"][self.key]["last_success"]["snapshot_id"], earlier)
+
+    def test_retention_preserves_first_anchor_tied_at_cutoff(self):
+        prior = self.capture(1)
+        with patch.object(snapshots, "uuid4", side_effect=["00000000-0000-4000-8000-000000000001",
+                                                          "00000000-0000-4000-8000-000000000002"]):
+            anchor = self.capture(2, skip_key="linux.cgroup.cpu.weight")
+            self.capture(2, quota=450000)
+        cutoff = "2026-12-01T00:00:02Z"
+        manager.retention(self.root, "test", cutoff, apply=True)
+        result = manager.context_at(self.root, self.key, at=cutoff, anchor_id=anchor, experiment="test",
+                                    host_id="a", scope="cgroup", instance_id="example-cgroup-a")
+        self.assertEqual(result["fields"][self.key]["last_success"]["snapshot_id"], prior)
 
     def test_comparison_reads_only_indexed_ranges(self):
         old, new = self.capture(1), self.capture(2, quota=300000)

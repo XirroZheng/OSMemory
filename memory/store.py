@@ -96,7 +96,7 @@ class Round:
         # Logical provenance survives byte-for-byte compaction to another segment.
         location = {"snapshot_id": sid}
         event = dict(snapshot_id=sid, experiment_id=self.row["experiment_id"], parameter_id=key,
-                     status=gap or (entry.status if entry else comparison.gap_status(self.manifest)),
+                     status=gap or (entry.status if entry else comparison.gap_status(self.manifest, key)),
                      observation=None, provenance=location)
         if entry and entry.line:
             location["line"] = entry.line

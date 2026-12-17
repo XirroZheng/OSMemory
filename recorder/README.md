@@ -6,6 +6,12 @@
 - `capture` 采一轮并调用 L3 写入快照。`--store` 指定统一归档根目录，默认 `snapshot/runs/`。标准输出返回快照 ID。选择 `--format jsonl` 时只输出读数。
 - `watch` 读取计划，合并同刻到期的字段，安排每轮读取与发布。`--rounds` 限制轮数。`--continuous` 还管理单实例锁、磁盘预留和退出信号，在首次发布前调用 L3 同步索引。
 
+## 关联实验记录
+
+`capture` 和 `watch` 都可指定 `--event-ref`。每次独立试验使用一个不包含成绩的唯一 ID。将相同 ID 写入外部负载发生器的结果表，按测量起止时间选取同一次试验的快照。不要用相邻文件名猜测对应关系。跨重启或重新创建 cgroup 后分开计算计数增量。
+
+每个定时快照的 `collection` 保存 `run_id`、本轮序号、各组周期和 `group_selections`（每组计划中的 ID 和前缀）。结合 `due_groups`、`missed_ticks` 和本轮 `selection` 区分计划与实际采集。被跳过的时刻没有实测值，前缀也不能证明该时刻实际存在某个动态字段。业务成绩、动作和评估标签由实验层保管。
+
 ## 长期运行
 
 从项目根目录使用 [long-term.toml](../collection/long-term.toml) 可以启动一份只读主机参数的采集计划。使用 TOML 配置需要 Python 3.11 及以上。下面的命令会持续追加快照并按块更新索引，按 Ctrl+C 停止。

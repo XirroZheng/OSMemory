@@ -58,9 +58,9 @@ def main(argv=None):
     for cmd in (once, timed):
         cmd.add_argument("--experiment", default="manual")
         cmd.add_argument("--store", type=Path)
+        cmd.add_argument("--event-ref", help="external trial or event ID stored with each snapshot")
     once.add_argument("--format", choices=("snapshot","jsonl"), default="snapshot")
     once.add_argument("--trigger", default="manual")
-    once.add_argument("--event-ref")
     mode = timed.add_mutually_exclusive_group(required=True)
     mode.add_argument("--rounds", type=int)
     mode.add_argument("--continuous", action="store_true")

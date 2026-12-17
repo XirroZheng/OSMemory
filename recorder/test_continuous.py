@@ -1,4 +1,6 @@
 from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -6,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from collection import Options
-from recorder import continuous, schedule
+from recorder import cli, continuous, schedule
 from memory import store as memory
 from memory.retention import delete_experiment
 from snapshot import store as snapshots
@@ -23,6 +25,34 @@ class ContinuousTests(TestCase):
         self.assertEqual(schedule.cadence_groups(["a","b"], [], ["b"]), {"fast":{"a"},"slow":{"b"}})
         with self.assertRaises(ValueError):
             schedule.cadence_groups(["a"], ["a"], ["a"])
+
+    def test_watch_records_trial_and_full_plan_on_every_frame(self):
+        config = self.root / "plan.toml"
+        config.write_text('''sources = ["procfs"]
+[[group]]
+name = "fast"
+every = 0.01
+ids = ["os.meminfo.MemAvailable"]
+[[group]]
+name = "initial"
+every = "once"
+prefixes = ["os.meminfo.MemFree"]
+''')
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(StringIO()):
+            result = cli.main(["watch", "--config", str(config), "--store", str(self.args.store),
+                               "--event-ref", "trial-7", "--rounds", "2"])
+        self.assertEqual(result, 0)
+        first, second = [snapshots.load_context(sid, store=self.args.store)[0]["collection"]
+                         for sid in output.getvalue().splitlines()]
+        self.assertEqual(first["due_groups"], ["fast", "initial"])
+        self.assertEqual(second["due_groups"], ["fast"])
+        for metadata in (first, second):
+            self.assertEqual(metadata["event_ref"], "trial-7")
+            self.assertEqual(metadata["group_selections"], {
+                "fast": {"ids": ["os.meminfo.MemAvailable"], "prefixes": []},
+                "initial": {"ids": [], "prefixes": ["os.meminfo.MemFree"]},
+            })
 
     def test_default_deadlines_and_cooperative_stop(self):
         now = [0]

@@ -13,14 +13,21 @@ def _baseline(journal, rows, cutoff):
         return set()
     anchor = completed[0]
     protected = {anchor["snapshot_id"]}
+    # Rows are newest first. Keep each boot's earliest retained anchor, even on ties.
+    first = {r["boot_id"]: index.order(r) for r in rows if r["finished_at"] >= cutoff}
+    first.setdefault(anchor["boot_id"], index.order(anchor))
     latest = defaultdict(dict)
     for row in completed:
-        if row["boot_id"] != anchor["boot_id"]:
+        # History uses observation time, even when a frame completed before the cutoff.
+        if row["last_observed"] >= cutoff:
+            protected.add(row["snapshot_id"])
+        limit = first.get(row["boot_id"])
+        if limit is None or index.order(row) > limit:
             continue
         for entry in store.entries(index.read(journal, row)):
             if entry.instance is None or entry.instant > cutoff:
                 continue
-            states = latest[entry.key, entry.scope, entry.instance]
+            states = latest[row["boot_id"], entry.key, entry.scope, entry.instance]
             if entry.status not in states or entry.order > states[entry.status].order:
                 states[entry.status] = entry
     for states in latest.values():

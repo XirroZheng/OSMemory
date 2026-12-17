@@ -27,9 +27,9 @@ class MemoryReader:
     def history(self, parameter_ids, **filters):
         return store.history(self._root, parameter_ids, **filters)
 
-    def context_at(self, parameter_ids, *, experiment, host_id, scope, instance_id, at, anchor_id=None):
+    def context_at(self, parameter_ids, *, experiment, host_id, scope, instance_id, at, anchor_id=None, boot_id=None):
         return manager.context_at(self._root, parameter_ids, experiment=experiment, host_id=host_id,
-                                  scope=scope, instance_id=instance_id, at=at, anchor_id=anchor_id)
+                                  scope=scope, instance_id=instance_id, at=at, anchor_id=anchor_id, boot_id=boot_id)
 
     def contexts_for_frames(self, frames):
         return manager.contexts_for_frames(self._root, frames)

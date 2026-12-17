@@ -64,7 +64,7 @@ else:
 
 ## 宿主配置
 
-- 一个接口实例绑定一个访问主体和一个目标。构造参数 `experiment, host_id, scope, instance_id, parameter_ids` 必填，`boot_id` 可选。请求可省略目标字段，传入时必须和绑定一致。宿主未限定启动周期时，请求可以进一步指定 `boot_id`。
+- 一个接口实例绑定一个访问主体和一个目标。构造参数 `experiment, host_id, scope, instance_id, parameter_ids` 必填，`boot_id` 可选。请求可省略目标字段，传入时必须和绑定一致。宿主未限定启动周期时，请求可以进一步指定 `boot_id`。`get_context_at` 在指定的启动周期内选取锚点。未指定时按主机上最新可见的快照确定启动周期。
 - `parameter_ids` 是宿主授权的正式 ID 集合。请求中的 `parameter_ids` 必须是非空列表。检索条件自动加入的 ID 也要通过授权和数量检查。L5 不保存参数分类或语义表。
 - `sources` 默认为空，关闭当前观测和发现。启用时由宿主指定允许的 L2 来源，可通过 `selectors` 固定设备、cgroup、网卡或标签。可注入实现 `discover` 和 `read` 的 `collector`。发现结果只代表可见的候选字段，真实身份在读取时核对。L2 别名不能用来替换授权 ID。
 - `operations` 默认为下表全部操作，可用操作名集合缩小。当前参考还需要 `observe` 权限。历史访问只需要 `MemoryReader`。不要把对象本身、文件路径或 Python 执行能力交给模型，仅向外暴露请求入口。

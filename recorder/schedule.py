@@ -5,6 +5,7 @@ from itertools import count
 import math
 from threading import TIMEOUT_MAX
 import time
+import tomllib
 from uuid import uuid4
 
 from collection.engine import DEFAULT_REFRESH, ReadPlan
@@ -37,11 +38,6 @@ def strings(table, key):
 
 
 def load_groups(args):
-    try:
-        import tomllib
-    except ImportError as exc:
-        raise ValueError("--config requires Python 3.11 or later") from exc
-
     with args.config.open("rb") as stream:
         data = tomllib.load(stream)
     extra = data.keys() - {"sources", "discovery", "refresh_every", "node_collectors", "exclude_prefixes",
@@ -169,6 +165,7 @@ def rounds(groups, periods, limit, *, clock=time.monotonic_ns, sleep=time.sleep,
 def watch(args, publish, *, clock=time.monotonic_ns, sleep=time.sleep, stopped=lambda: False):
     groups = {g.name: g for g in args.groups}
     periods = {g.name: g.every for g in args.groups}
+    selections = {g.name: {"ids": list(g.ids), "prefixes": list(g.prefixes)} for g in args.groups}
     periodic = [name for name, seconds in periods.items() if seconds is not None]
     pending = [name for name, seconds in periods.items() if seconds is None]
     run_id, partial = str(uuid4()), False
@@ -182,11 +179,11 @@ def watch(args, publish, *, clock=time.monotonic_ns, sleep=time.sleep, stopped=l
         batch.plan = plan
         batch.options = replace(args.options, ids=ids, include_prefixes=prefixes)
         info = {"mode": "pull", "trigger": "timer", "run_id": run_id, "round": index,
-                "due_groups": due, "cadence_seconds": periods, "scheduled_offset_ns": deadlines,
-                "missed_ticks": missed,
+                "due_groups": due, "cadence_seconds": periods, "group_selections": selections,
+                "scheduled_offset_ns": deadlines, "missed_ticks": missed,
                 "refresh_every": plan.refresh_every if args.options.discovery == "periodic" else None}
-        if not args.config:
-            info.update(fast_ids=args.fast_id, slow_ids=args.slow_id)
+        if args.event_ref is not None:
+            info["event_ref"] = args.event_ref
         code = publish(batch, collection_info=info)
         if code is not None:
             pending.clear()

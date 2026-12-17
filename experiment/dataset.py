@@ -29,7 +29,7 @@ def load(path):
 def code_hash():
     root = Path(__file__).resolve().parent.parent
     h = sha256()
-    for folder in ("collection", "model", "snapshot", "memory", "retrieval", "interface", "client", "experiment"):
+    for folder in ("collection", "recorder", "model", "snapshot", "memory", "retrieval", "interface", "client", "experiment"):
         for file in sorted((root / folder).rglob("*.py")):
             if "runs" in file.relative_to(root).parts:
                 continue
