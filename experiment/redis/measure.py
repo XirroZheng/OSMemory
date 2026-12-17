@@ -14,14 +14,68 @@ import tempfile
 import time
 import uuid
 from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 
 import collection
-from memory.manager import record
+from memory.trials import Trial, record_trial
 
 GRID = list(itertools.product([10, 50, 100], [50, 100, 200, 400]))
 REF = 5
 FIELDS = ["linux.cgroup.cpu." + x for x in ("max", "weight", "stat", "pressure")]
+
+
+OBJECTIVE = "min-p99-ms.ontime100ms-ge99.batch-p05-ge3500"
+METRICS = ("p99_ms", "ontime_pct", "batch_p05", "throttled_pct", "pressure_pct")
+
+
+def config_id(settings):
+    quota, period = map(int, settings["cpu.max"].split())
+    if period % 1000 or quota * 5 != period * 3:
+        raise ValueError("unexpected Redis quota")
+    return GRID.index((period // 1000, int(settings["cpu.weight"])))
+
+
+def check_settings(ctx, readback):
+    actual = {
+        r["parameter_id"].removeprefix("linux.cgroup."): r["value"]
+        for r in ctx["records"]
+        if r["parameter_id"] in FIELDS[:2] and Path(r["target"]["locator"]["path"]).name == "redis"
+    }
+    if actual != readback:
+        raise ValueError("Redis settings changed during measurement")
+
+
+def trial_result(row):
+    if config_id(row["settings"]) != row["config"]:
+        raise ValueError("configuration disagrees with readback")
+    cpu = row["redis"]
+    a, b = map(datetime.fromisoformat, row["endpoints"])
+    if (
+        row["n"] <= 0
+        or not 0 <= row["late"] <= row["n"]
+        or row["p99"] <= 0
+        or b <= a
+        or not row["progress"]
+        or cpu["nr_periods"] <= 0
+    ):
+        raise ValueError("invalid Redis measurement")
+    values = (
+        row["p99"],
+        100 * (1 - row["late"] / row["n"]),
+        sorted(row["progress"])[(len(row["progress"]) - 1) // 20],
+        100 * cpu["nr_throttled"] / cpu["nr_periods"],
+        cpu["psi_usec"] / 10000 / (b - a).total_seconds(),
+    )
+    return Trial(
+        row["trial"],
+        row["workload"],
+        OBJECTIVE,
+        row["block"],
+        {"rate": row["rate"], "burst": row["burst"]},
+        row["settings"],
+        dict(zip(METRICS, values, strict=True)),
+    )
 
 
 def command(*args):
@@ -211,10 +265,12 @@ def run(args):
                 command(*cmd, str(args.warm))
             time.sleep(0.05 + random.Random(seed).random() * 0.1)
             pre = capture()
+            check_settings(pre, readback)
             before = steal()
             y = json.loads(command(*cmd, str(args.seconds)))
             stolen = steal() - before
             post = capture()
+            check_settings(post, readback)
             if (
                 worker.poll() is not None
                 or redis.poll() is not None
@@ -236,16 +292,10 @@ def run(args):
             for g in (fg, bg):
                 old, new = (counters(c, g) for c in (pre, post))
                 row[g.name] = {k: v - old[k] for k, v in new.items()}
-            row["snapshots"] = [
-                record(
-                    c,
-                    root=out / "memory",
-                    experiment="redis",
-                    collection_info={"trial": trial, "edge": edge},
-                )[0]
-                for edge, c in zip(("pre", "post"), (pre, post))
-            ]
             row["endpoints"] = [pre["finished_at"], post["started_at"]]
+            row["snapshots"] = record_trial(
+                pre, post, trial_result(row), root=out / "memory", experiment="redis"
+            )
             print(json.dumps(row), file=results, flush=True)
             print(
                 b,

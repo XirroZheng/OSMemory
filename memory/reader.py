@@ -3,7 +3,8 @@ from pathlib import Path
 
 from snapshot import comparison
 from snapshot.store import DEFAULT_STORE
-from . import manager, store
+
+from . import manager, store, trials
 
 
 class MemoryReader:
@@ -12,6 +13,10 @@ class MemoryReader:
 
     def list_snapshots(self, **filters):
         return store.list_snapshots(self._root, **filters)
+
+    def trials(self, *, experiment, workloads, objective):
+        return trials.read_trials(self._root, experiment=experiment,
+                                  workloads=workloads, objective=objective)
 
     def get_snapshot(self, snapshot_id):
         return store.get_snapshot(self._root, snapshot_id)

@@ -10,66 +10,91 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from statistics import mean, median
+from statistics import mean
 
 from client import ChatCompletions
 from client.chat import ModelError
+from interface.tuning import render_history
+from memory import MemoryReader
+from retrieval.tuning import aggregate, select
 
-from .measure import GRID, REF
+from .measure import GRID, METRICS, OBJECTIVE, REF, config_id
 
 TRAIN = ("R1", "R2", "R3", "R4")
-BASE = ("none", "winner", "masked", "full", "kernel")
+TEST = ("R5", "R6")
+BASE = ("none", "winner", "top2", "cross", "cross_masked", "full")
+LIMIT = {"winner": 1, "top2": 2, "top3": 3, "cross": 2, "cross_masked": 2}
 
 
-# Mean excess p99 is only computed for feasible choices.
-def metrics(r):
-    cpu = r["redis"]
-    a, b = map(datetime.fromisoformat, r["endpoints"])
-    return (
-        r["p99"],
-        100 * (1 - r["late"] / r["n"]),
-        sorted(r["progress"])[(len(r["progress"]) - 1) // 20],
-        100 * cpu["nr_throttled"] / max(cpu["nr_periods"], 1),
-        cpu["psi_usec"] / 10000 / (b - a).total_seconds(),
-    )
-
-
-def rank(y):
-    p, ok, bg, *_ = y
+def rank(metrics):
+    ok, bg = metrics["ontime_pct"], metrics["batch_p05"]
     deficit = max(99 - ok, 0) / 99 + max(3500 - bg, 0) / 3500
-    return deficit, p
+    return deficit, metrics["p99_ms"]
 
 
-def table(rows, task):
-    groups = [
-        [r for r in rows if r["workload"] == task and r["config"] == i] for i in range(len(GRID))
-    ]
-    for group in groups:
-        if sorted(r["block"] for r in group) != [1, 2, 3]:
-            raise ValueError("expected three blocks for " + task)
-    return [tuple(map(median, zip(*map(metrics, g)))) for g in groups]
+def load_tables(data, stage, workloads, *, profile=False):
+    reader = MemoryReader(data / stage / "memory")
+    samples = reader.trials(experiment="redis", workloads=workloads, objective=OBJECTIVE)
+    tables = aggregate(samples, config_key=config_id, blocks=[0] if profile else [1, 2, 3])
+    expected = {REF} if profile else set(range(len(GRID)))
+    for w in workloads:
+        if set(tables.get(w, {})) != expected:
+            raise ValueError(f"incomplete {stage} trial grid for {w}")
+        if any(
+            t.metrics.keys() != set(METRICS) or t.metrics["p99_ms"] <= 0 for t in tables[w].values()
+        ):
+            raise ValueError("invalid Redis trial metrics")
+    return tables
 
 
-def history(rows, task):
-    return {w: table(rows, w) for w in TRAIN if w != task}
+def features(table):
+    return next(iter(table.values())).samples[0].trial.features
 
 
-def best(t):
-    return min(range(len(t)), key=lambda i: rank(t[i]))
+def neighbors(profile, sources):
+    q = features(profile)
+
+    def distance(w):
+        f = features(sources[w])
+        return (f["burst"] != q["burst"], abs(f["rate"] - q["rate"]), f["rate"], w)
+
+    return sorted(sources, key=distance)
 
 
-def describe(r):
-    return str(r["rate"]) + (" burst" if r["burst"] else " steady")
+def history(data, task):
+    stage = "profile" if task in TRAIN else "midprofile"
+    profile = load_tables(data, stage, [task], profile=True)[task]
+    sources = load_tables(data, "matrix", [w for w in TRAIN if w != task])
+    return profile, sources
 
 
-def values(y, kernel):
-    p, ok, bg, th, psi = y
+def best(table):
+    return min(table, key=lambda i: (rank(table[i].metrics), i))
+
+
+def describe(table):
+    f = features(table)
+    return str(f["rate"]) + (" burst" if f["burst"] else " steady")
+
+
+def values(metrics, kernel):
+    p, ok, bg, th, psi = (metrics[k] for k in METRICS)
     return f"{p:.2f} {ok:.3f} {bg:.0f}" + (f" {th:.1f} {psi:.1f}" if kernel else "")
 
 
-def prompt(profile, profiles, sources, mode, seed):
-    task = profile["workload"]
-    assert task not in sources
+def prompt(task, profile, sources, mode, seed):
+    selected = (
+        select(
+            sources,
+            target=task,
+            sources=neighbors(profile, sources),
+            rank=rank,
+            limit=LIMIT.get(mode, len(GRID)),
+            cross=mode in ("cross", "cross_masked"),
+        )
+        if mode != "none"
+        else {}
+    )
     rng = random.Random(f"{task}-{seed}")
     order = list(range(len(GRID)))
     rng.shuffle(order)
@@ -87,28 +112,20 @@ def prompt(profile, profiles, sources, mode, seed):
         ),
         "Menu letter=period_ms/weight: " + menu,
         "Columns: letter p99 ontime% batch [throttled_periods% CPU_pressure%].",
-        f"Target {describe(profile)} GET/s, independent initial measurement: {names[REF]} {values(metrics(profile), True)}",
-        "History rows are medians of three runs. * marks each source's best feasible setting. ? means hidden.",
+        f"Target {describe(profile)} GET/s, independent initial measurement: {names[REF]} {values(profile[REF].metrics, True)}",
+        "History rows are medians of three runs. * marks each source's top setting by the stated objective. ? means hidden.",
     ]
-    keys = list(sources)
+    keys = sorted(selected)
     rng.shuffle(keys)
-    if mode == "none":
-        lines.append("No history.")
-    else:
-        for w in keys:
-            t = sources[w]
-            top = best(t)
-            lines.append(f"Source {describe(profiles[w])} GET/s")
-            for i in order:
-                if mode == "top3" and i not in sorted(order, key=lambda j: rank(t[j]))[:3]:
-                    continue
-                if mode == "winner" and i != top:
-                    continue
-                content = (
-                    "? ? ?" if mode == "masked" and i != top else values(t[i], mode == "kernel")
-                )
-                lines.append(("*" if i == top else "") + names[i] + " " + content)
-    return "\n".join(lines), {v: k for k, v in names.items()}
+    body, trace = render_history(
+        {w: selected[w] for w in keys},
+        labels=names,
+        describe=lambda w: describe(sources[w]) + " GET/s",
+        values=lambda metrics: values(metrics, mode == "kernel"),
+        mask="? ? ?" if mode in ("masked", "cross_masked") else None,
+    )
+    lines.append(body)
+    return "\n".join(lines), {v: k for k, v in names.items()}, trace
 
 
 def read(path):
@@ -116,15 +133,13 @@ def read(path):
         return list(map(json.loads, f))
 
 
-def plans(profiles, rows, tasks, modes, seeds):
+def plans(data, tasks, modes, seeds):
     planned = []
     for task in tasks:
-        source_rows = [r for r in rows if r["workload"] != task]
+        profile, sources = history(data, task)
         for seed in seeds:
             for mode in modes:
-                msg, mapping = prompt(
-                    profiles[task], profiles, history(source_rows, task), mode, seed
-                )
+                msg, mapping, trace = prompt(task, profile, sources, mode, seed)
                 planned.append(
                     {
                         "task": task,
@@ -132,11 +147,31 @@ def plans(profiles, rows, tasks, modes, seeds):
                         "seed": seed,
                         "prompt": msg,
                         "mapping": mapping,
+                        "profile_trial": profile[REF].samples[0].trial.trial_id,
+                        "evidence": trace,
                         "sha": hashlib.sha256(msg.encode()).hexdigest(),
                     }
                 )
     random.Random(1906).shuffle(planned)
     return planned
+
+
+def job(p):
+    return p["task"], p["mode"], p["seed"]
+
+
+def checked(log, planned):
+    results = {}
+    for entry in log:
+        key = job(entry)
+        if (
+            key in results
+            or key not in planned
+            or any(entry.get(k) != v for k, v in planned[key].items())
+        ):
+            raise ValueError("duplicate or changed decision, use a fresh round")
+        results[key] = entry
+    return results
 
 
 def infer(p, timeout):
@@ -148,7 +183,10 @@ def infer(p, timeout):
         choice = reply["choices"][0]
         raw = choice["message"]["content"] or ""
         p.update(
-            model=reply["model"], raw=raw, usage=reply["usage"], finish=choice["finish_reason"]
+            model=reply["model"],
+            raw=raw,
+            usage=reply.get("usage") or {},
+            finish=choice["finish_reason"],
         )
         if re.fullmatch("[A-L]", raw.strip()) and choice["finish_reason"] == "stop":
             p["config"] = p["mapping"][raw.strip()]
@@ -158,16 +196,20 @@ def infer(p, timeout):
     return p
 
 
-def evaluate(rows, plans):
+def evaluate(tables, plans):
     out = []
     for p in plans:
         task = p["task"]
-        t = table(rows, task)
+        t = tables[task]
         fallback = p["config"] is None
         i = REF if fallback else p["config"]
-        y = t[i]
-        feasible = bool(y and rank(y)[0] == 0)
+        y = t[i].metrics
+        feasible = rank(y)[0] == 0
         oracle = best(t)
+        optimum = t[oracle].metrics
+        if rank(optimum)[0] != 0:
+            oracle = None
+        opt_ms = optimum["p99_ms"] if oracle is not None else None
         out.append(
             {
                 "task": task,
@@ -175,11 +217,11 @@ def evaluate(rows, plans):
                 "seed": p["seed"],
                 "config": i,
                 "fallback": int(fallback),
-                "p99": y[0],
+                "p99": y["p99_ms"],
                 "feasible": int(feasible),
                 "oracle": oracle,
-                "opt_ms": t[oracle][0],
-                "regret": round(100 * (y[0] / t[oracle][0] - 1), 3) if feasible else None,
+                "opt_ms": opt_ms,
+                "regret": round(100 * (y["p99_ms"] / opt_ms - 1), 3) if feasible else None,
                 "tokens": p.get("usage", {}).get("prompt_tokens"),
                 "seconds": p.get("seconds"),
             }
@@ -187,18 +229,11 @@ def evaluate(rows, plans):
     return out
 
 
-def baselines(rows, profiles, tasks):
+def baselines(data, tasks):
     for task in tasks:
-        hist = history(rows, task)
-        q = profiles[task]
-        near = min(
-            hist,
-            key=lambda w: (
-                profiles[w]["burst"] != q["burst"],
-                abs(profiles[w]["rate"] - q["rate"]),
-            ),
-        )
-        ranks = [sorted(range(len(GRID)), key=lambda i: rank(t[i])) for t in hist.values()]
+        profile, hist = history(data, task)
+        near = neighbors(profile, hist)[0]
+        ranks = [sorted(t, key=lambda i: (rank(t[i].metrics), i)) for t in hist.values()]
         common = min(range(len(GRID)), key=lambda i: mean(order.index(i) for order in ranks))
         for mode, i in (("reference", REF), ("nearest", best(hist[near])), ("mean_rank", common)):
             yield {"task": task, "mode": mode, "seed": 0, "config": i}
@@ -208,63 +243,90 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("inspect", "infer", "retry", "score"))
     parser.add_argument("data", type=Path)
-    parser.add_argument("--tasks", nargs="+", default=TRAIN)
-    parser.add_argument("--modes", nargs="+", choices=(*BASE, "top3"), default=BASE)
+    parser.add_argument("--tasks", nargs="+", choices=TRAIN + TEST, default=TRAIN)
+    parser.add_argument(
+        "--modes", nargs="+", choices=(*BASE, "top3", "masked", "kernel"), default=BASE
+    )
     parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23, 37])
     parser.add_argument("--timeout", type=int, default=180)
-    parser.add_argument("--round", default="r1")
+    parser.add_argument("--round", default="v21")
     parser.add_argument("--workers", type=int, default=2)
     a = parser.parse_args()
-    profiles = {r["workload"]: r for r in read(a.data / "profile/rows.jsonl")}
-    rows = read(a.data / "matrix/rows.jsonl")
-    if set(a.tasks) & {"R5", "R6"}:
-        for r in read(a.data / "midprofile/rows.jsonl"):
-            if r["rate"] == 156000:
-                task = "R6" if r["burst"] else "R5"
-                profiles[task] = dict(r, workload=task)
-        if a.action == "score":
-            rows += read(a.data / "midpoint/rows.jsonl")
-    outfile = a.data / (a.round + ".jsonl")
-    choices = read(outfile) if outfile.exists() else []
-    pending = plans(profiles, rows, a.tasks, a.modes, a.seeds)
+    if any(len(set(group)) != len(group) for group in (a.tasks, a.modes, a.seeds)):
+        parser.error("tasks, modes and seeds must not repeat")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", a.round):
+        parser.error("invalid round name")
+    pending = plans(a.data, a.tasks, a.modes, a.seeds)
     if a.action == "inspect":
-        print(len(pending), pending[0]["prompt"])
+        for p in pending:
+            print(p["task"], p["mode"], p["seed"], len(p["evidence"]), p["sha"][:12])
+        print(pending[0]["prompt"])
+        return
+
+    outfile = a.data / (a.round + ".jsonl")
     retries = outfile.with_suffix(".retry.jsonl")
-    attempts = read(retries) if retries.exists() else []
+    planned = {job(p): p for p in pending}
+    choices = checked(read(outfile) if outfile.exists() else [], planned)
+    timeouts = {k: planned[k] for k, p in choices.items() if p.get("error") == "timeout"}
+    attempts = checked(read(retries) if retries.exists() else [], timeouts)
     if a.action in ("infer", "retry"):
-        target = outfile
-        if a.action == "retry":
-            target = retries
-            timeouts = {p["sha"] for p in choices if p.get("error") == "timeout"}
-            pending = [p for p in pending if p["sha"] in timeouts]
-            choices = attempts
-        done = {p["sha"] for p in choices}
+        target, todo, done = (
+            (outfile, planned, choices) if a.action == "infer" else (retries, timeouts, attempts)
+        )
         with target.open("a") as f, ThreadPoolExecutor(a.workers) as pool:
             for p in pool.map(
-                lambda p: infer(p, a.timeout), [p for p in pending if p["sha"] not in done]
+                lambda p: infer(p, a.timeout), [p for k, p in todo.items() if k not in done]
             ):
                 print(json.dumps(p), file=f, flush=True)
                 print(
                     p["task"], p["mode"], p["config"], p.get("error", ""), p["seconds"], flush=True
                 )
-    if a.action == "score":
-        if {p["sha"] for p in choices} != {p["sha"] for p in pending}:
-            raise ValueError("choice set does not match the planned prompts")
-        resolved = {r["sha"]: r for r in attempts}
-        first = choices
-        primary = []
-        for p in choices:
-            retry = resolved.get(p["sha"])
-            if retry:
-                if p.get("error") != "timeout":
-                    raise ValueError("retry without timeout")
-                p = dict(retry, seconds=round(p["seconds"] + retry["seconds"], 3))
-            primary.append(p)
-        for label, group in [("first", first), ("resolved", primary)]:
-            scores = evaluate(rows, group + list(baselines(rows, profiles, a.tasks)))
-            save_scores(
-                outfile if label == "resolved" else outfile.with_suffix(".first.jsonl"), scores
-            )
+        return
+
+    if choices.keys() != planned.keys():
+        raise ValueError("decision log is incomplete")
+    tables = {}
+    for stage, group in (("matrix", TRAIN), ("midpoint", TEST)):
+        if targets := [w for w in a.tasks if w in group]:
+            grid = load_tables(a.data, stage, targets)
+            profile_stage = "profile" if stage == "matrix" else "midprofile"
+            profiles = load_tables(a.data, profile_stage, targets, profile=True)
+            for w in targets:
+                if features(profiles[w]) != features(grid[w]):
+                    raise ValueError(f"{w} profile and scoring workloads disagree")
+            tables.update(grid)
+    baseline = list(baselines(a.data, a.tasks))
+    resolved = choices.copy()
+    for k, retry in attempts.items():
+        resolved[k] = dict(retry, seconds=round(choices[k]["seconds"] + retry["seconds"], 3))
+    for path, group in [(outfile.with_suffix(".first.jsonl"), choices), (outfile, resolved)]:
+        save_scores(path, evaluate(tables, list(group.values()) + baseline))
+
+
+def paired_results(scores):
+    """Compare the same workload and permutation. Only feasible pairs have a latency comparison."""
+    index = {job(p): p for p in scores}
+    for control in ("top2", "cross_masked"):
+        for task in sorted({p["task"] for p in scores}):
+            pairs = [
+                (p, index[task, control, seed])
+                for (w, mode, seed), p in index.items()
+                if w == task and mode == "cross" and (task, control, seed) in index
+            ]
+            if not pairs:
+                continue
+            delta = [p["p99"] - q["p99"] for p, q in pairs if p["feasible"] and q["feasible"]]
+            yield {
+                "task": task,
+                "control": control,
+                "pairs": len(pairs),
+                "cross_feasible": sum(p["feasible"] for p, _ in pairs),
+                "control_feasible": sum(q["feasible"] for _, q in pairs),
+                "wins": sum(d < 0 for d in delta),
+                "ties": delta.count(0),
+                "losses": sum(d > 0 for d in delta),
+                "with_fallback": sum(bool(p["fallback"] or q["fallback"]) for p, q in pairs),
+            }
 
 
 def save_scores(outfile, scores):
@@ -272,18 +334,22 @@ def save_scores(outfile, scores):
         writer = csv.DictWriter(f, fieldnames=list(scores[0]))
         writer.writeheader()
         writer.writerows(scores)
+    print(outfile.with_suffix(".csv").name)
     for mode in dict.fromkeys(p["mode"] for p in scores):
         group = sorted(
             (p for p in scores if p["mode"] == mode), key=lambda p: (p["task"], p["seed"])
         )
         reg = [p["regret"] for p in group if p["feasible"]]
+        tokens = [p["tokens"] for p in group if p["tokens"] is not None]
         print(
             mode,
-            len(reg),
+            f"{len(reg)}/{len(group)} feasible",
             round(mean(reg), 2) if reg else "-",
             [p["config"] for p in group],
-            round(mean([p["tokens"] for p in group if p["tokens"]] or [0]), 2),
+            round(mean(tokens), 2) if tokens else "-",
         )
+    for comparison in paired_results(scores):
+        print(comparison)
 
 
 if __name__ == "__main__":

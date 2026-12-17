@@ -1,4 +1,10 @@
-# OS Memory
+# OSMemory v2.1
+
+**负载变化后，每个历史负载只能给模型两条配置记录，第二条该选什么？**
+
+[Redis 实验](experiment/redis/README.md)固定展示本负载的冠军。第二条可以展示本负载的亚军，也可以展示另一个负载的冠军在这里的实测表现。我们检验哪种信息更有助于模型为新负载选择配置。
+
+实验只评估固定候选集合中的首次选择。每条记录是同一负载和配置下多次测量的汇总。行数相等不保证输入 token 数相等，筛选也不会删除底层归档。
 
 运行环境为 Linux 和 Python 3.11 或更新版本。使用项目虚拟环境运行采集、归档与测试。涉及 cgroup 的采集要求目标位于 cgroup v2 文件系统。开发机可做功能验证，正式测量应在固定的 Linux 实验主机上完成并记录内核、CPU 拓扑与资源限制。
 
@@ -8,9 +14,9 @@
 | --- | --- | --- |
 | L1 | 提供内核与硬件运行状态 | Linux 系统接口 |
 | L2 | 动态发现、绑定目标、按需读取原始参数 | [collection](collection/README.md) |
-| L3 | 发布与校验快照，维护历史索引、版本和保留策略 | [snapshot](snapshot/README.md)、[memory](memory/README.md) |
-| L4 | 检索历史状态与观测变化片段，按条件筛选和排序 | [retrieval](retrieval/README.md) |
-| L5 | 为大模型和 Agent 提供运行记忆访问接口 | [interface](interface/README.md)，只读接口和模型工具 |
+| L3 | 关联调优结果与前后快照，维护索引、版本和保留策略 | [snapshot](snapshot/README.md)、[memory](memory/README.md) |
+| L4 | 汇总重复试验，筛选调优记录，检索状态和变化片段 | [retrieval](retrieval/README.md) |
+| L5 | 把选中的记录展示给模型，分离审计信息，提供只读工具 | [interface](interface/README.md)，只读接口和模型工具 |
 
 ## 共享模型
 
@@ -24,6 +30,8 @@
 ## 调用关系
 
 ```text
+调优历史写入  实验程序 → collection → memory.trials.record_trial → snapshot
+调优历史筛选  实验程序 → MemoryReader.trials → retrieval.tuning → interface.tuning
 单轮读取      调用方 → collection → model.Context
 定时与归档    recorder → collection → model.Context → memory.manager.record → snapshot
 只读访问      调用方 → interface.MemoryInterface.call → 按操作选择 L2、L3 或 L4

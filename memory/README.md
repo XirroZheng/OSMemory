@@ -25,6 +25,21 @@ python3 -B -m memory --store "$ROOT" context-at linux.cgroup.cpu.max --experimen
 python3 -B -m memory --store "$ROOT" changes "$BEFORE" "$AFTER" linux.cgroup.cpu.max
 ```
 
+## 调优试验归档
+
+[trials.py](trials.py) 的 `Trial` 记录试验 ID、负载、目标、重复编号、负载特征、实际配置和数值指标。调用方负责核对配置、计算业务指标并定义目标。L3 不判断哪条记录更优。
+
+```python
+from memory.trials import record_trial
+
+pre, post = record_trial(before, after, trial, root=root, experiment="redis")
+samples = MemoryReader(root).trials(
+    experiment="redis", workloads=["R1", "R2"], objective=trial.objective
+)
+```
+
+两次采样须来自同一主机与启动周期，前一次完成时间早于后一次开始时间。结束帧保存结果和起始快照 ID。仅读到起始帧不会产生一条成绩。结果按负载和目标过滤，缺失端点、配对错误和返回集合中的重复试验 ID 都会报错。读取会扫描相应实验的快照，目前适用于小型试验表。保留策略按帧裁剪，需复核的试验请完整保留两个端点。
+
 ## 索引和恢复
 
 `index.py` 按段建立带校验的压缩 `.idx`。每帧保存时间、ID、偏移、长度、摘要及统计。每块最多 16 帧，合并记录覆盖过的参数、作用域和实例。原始观测只存一份。查询先按流和时间范围选段，明确指定实例的历史查询还可跳过无匹配的块。需要报告缺口时仍检查相应轮次。

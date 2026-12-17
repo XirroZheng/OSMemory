@@ -1,0 +1,80 @@
+"""Select measured configurations from source workloads under a per-source row budget."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from statistics import median
+
+from memory.trials import ArchivedTrial
+
+
+@dataclass(frozen=True)
+class Evidence:
+    metrics: dict
+    samples: tuple[ArchivedTrial, ...]
+
+
+def aggregate(trials, *, config_key, blocks):
+    """Group repeats before ranking. Reject collisions, missing repeats and mixed objectives."""
+    expected = list(blocks)
+    if (
+        not expected
+        or any(type(b) is not int or b < 0 for b in expected)
+        or len(set(expected)) != len(expected)
+    ):
+        raise ValueError("expected distinct nonnegative trial blocks")
+    expected.sort()
+    groups = defaultdict(list)
+    features, settings = {}, {}
+    schema = None
+    for sample in trials:
+        t = sample.trial
+        if schema is None:
+            schema = t.objective, t.metrics.keys()
+        if schema != (t.objective, t.metrics.keys()):
+            raise ValueError("inconsistent objective or metrics")
+        if features.setdefault(t.workload, t.features) != t.features:
+            raise ValueError("inconsistent workload features")
+        key = config_key(t.settings)
+        if settings.setdefault(key, t.settings) != t.settings:
+            raise ValueError("inconsistent settings for configuration")
+        groups[t.workload, key].append(sample)
+    tables = {}
+    for (workload, config), group in groups.items():
+        group.sort(key=lambda s: s.trial.block)
+        if [s.trial.block for s in group] != expected:
+            raise ValueError(f"missing or duplicate blocks for {workload} / {config}")
+        first = group[0].trial
+        metrics = {k: median(s.trial.metrics[k] for s in group) for k in first.metrics}
+        tables.setdefault(workload, {})[config] = Evidence(metrics, tuple(group))
+    return tables
+
+
+def select(tables, *, target, sources, rank, limit, cross=False):
+    """Sources are ordered by relevance to the target, independent of target outcomes.
+
+    Each source contributes its winner first. Cross-selection fills remaining slots
+    with other winners measured here, then uses local rank for any unused slots.
+    """
+    sources = tuple(sources)
+    if target in tables or target in sources:
+        raise ValueError("target must be held out")
+    if len(set(sources)) != len(sources) or set(sources) != set(tables):
+        raise ValueError("expected each source exactly once")
+    if type(limit) is not int or limit < 1:
+        raise ValueError("positive row budget required")
+    ranked = {}
+    for w in sources:
+        if not tables[w]:
+            raise ValueError(f"no evidence for {w}")
+        ranked[w] = sorted(tables[w], key=lambda k: (rank(tables[w][k].metrics), k))
+    winners = [order[0] for order in ranked.values()] if cross else []
+    selected = {}
+    for w, order in ranked.items():
+        priority = dict.fromkeys([order[0], *winners, *order])
+        selected[w] = {}
+        for k in priority:
+            if k in tables[w]:
+                selected[w][k] = tables[w][k]
+                if len(selected[w]) == limit:
+                    break
+    return selected
