@@ -174,10 +174,16 @@ def checked(log, planned):
     return results
 
 
-def infer(p, timeout):
-    client = ChatCompletions.from_profile()
+def infer(client, p, timeout):
     start = time.monotonic()
-    p = dict(p, started=datetime.now(UTC).isoformat(), model=client.model, config=None)
+    p = dict(
+        p,
+        started=datetime.now(UTC).isoformat(),
+        requested_model=client.model,
+        reasoning_effort=client.reasoning_effort,
+        model=client.model,
+        config=None,
+    )
     try:
         reply = client.complete([{"role": "user", "content": p["prompt"]}], [], timeout=timeout)
         choice = reply["choices"][0]
@@ -270,12 +276,19 @@ def main():
     timeouts = {k: planned[k] for k, p in choices.items() if p.get("error") == "timeout"}
     attempts = checked(read(retries) if retries.exists() else [], timeouts)
     if a.action in ("infer", "retry"):
+        client = ChatCompletions.from_profile()
+        for entry in (*choices.values(), *attempts.values()):
+            if (entry.get("requested_model"), entry.get("reasoning_effort")) != (
+                client.model,
+                client.reasoning_effort,
+            ):
+                raise ValueError("model or reasoning effort changed, use a fresh round")
         target, todo, done = (
             (outfile, planned, choices) if a.action == "infer" else (retries, timeouts, attempts)
         )
         with target.open("a") as f, ThreadPoolExecutor(a.workers) as pool:
             for p in pool.map(
-                lambda p: infer(p, a.timeout), [p for k, p in todo.items() if k not in done]
+                lambda p: infer(client, p, a.timeout), [p for k, p in todo.items() if k not in done]
             ):
                 print(json.dumps(p), file=f, flush=True)
                 print(

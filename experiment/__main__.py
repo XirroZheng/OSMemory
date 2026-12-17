@@ -97,7 +97,8 @@ def run(root, args):
     for case, group in jobs:
         question(case, group, args.bytes)  # Validate the full B payload before any paid call.
     client = ChatCompletions.from_profile(args.profile, model=args.model)
-    config = dict(profile=args.profile, model=client.model, groups=args.groups, pairs=args.pairs,
+    config = dict(profile=args.profile, model=client.model, reasoning_effort=client.reasoning_effort,
+                  groups=args.groups, pairs=args.pairs,
                   seed=data["seed"], planned=len(jobs), budget=asdict(budget),
                   source=data["source"], capture_hash=data["code_hash"], runner_hash=version,
                   dataset_sha256=audit["dataset_sha256"])

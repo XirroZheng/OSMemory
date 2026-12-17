@@ -11,28 +11,27 @@
 
 两种协议复用同一个工具目录、访问权限和预算。仅使用文本消息和本地函数工具，不支持模型服务内置的远程工具或流式响应。
 
-### WSL 长期实验配置
+### Linux 与 WSL 长期实验配置
 
-在 WSL 的 Bash 终端运行以下命令，按提示依次输入服务商提供的完整请求 URL、模型 ID、API Key。URL 通常以 `/chat/completions` 或 `/responses` 结尾，客户端不会拼接路径或跟随重定向。远程服务使用 HTTPS，本机回环地址可用 HTTP。密钥只输入原始值，不加 Bearer，不要粘贴到聊天、源码或命令行参数中。
+在仓库根目录的 Bash 终端运行以下命令，按提示依次输入服务商提供的完整请求 URL、模型 ID、API Key。URL 通常以 `/chat/completions` 或 `/responses` 结尾，客户端不会拼接路径或跟随重定向。远程服务使用 HTTPS，本机回环地址可用 HTTP。密钥只输入原始值，不加 Bearer，不要粘贴到聊天、源码或命令行参数中。
 
 ```bash
-cd /home/xirro/osmemory
 python3 -B -m client.configure main
 ```
 
-看到“已保存配置 main”只表示本地保存完成。此步骤不访问模型服务。用户目录 `~/.config/osmemory/` 的权限为 700。地址和默认模型存在 `main.json`，密钥和对应的服务地址存在 `main.key`，文件权限均为 600。密钥文件为本机明文，请勿上传或提交。客户端核对两个文件的服务地址，避免切换服务时误用旧密钥。
+看到“已保存配置 main”只表示本地保存完成。此步骤不访问模型服务。用户目录 `~/.config/osmemory/` 的权限为 700。地址、默认模型和可选推理强度存在 `main.json`，密钥和对应的服务地址存在 `main.key`，文件权限均为 600。密钥文件为本机明文，请勿上传或提交。客户端核对两个文件的服务地址，避免切换服务时误用旧密钥。
 
 - 同一服务修改默认模型，运行 `python3 -B -m client.configure main --model '新模型ID'`。
+- 运行 `python3 -B -m client.configure main --reasoning-effort high` 设置推理强度，也可以和 `--model` 一起更新。传入 `default` 可恢复服务端默认值。未设置时省略此参数。Chat Completions 使用 `reasoning_effort`，Responses 使用 `reasoning.effort`。请按服务商文档选择支持的档位。
 - 临时切换模型，使用 `ChatCompletions.from_profile("main", model="另一个模型ID")`，文件不会改变。
 - 新增另一家服务，运行 `python3 -B -m client.configure backup`。在代码中用 `ChatCompletions.from_profile("backup")` 选择。
 - 轮换密钥或更换地址时，重新执行对应配置名的交互命令，确认替换并输入三项内容。
 
 ### 临时环境变量
 
-临时实验或自动化可以选用 `ChatCompletions.from_env()`。两个入口分别读取自己的配置，不会跨来源回退。下面的环境变量仅影响当前 Shell 及其启动的子进程。
+临时实验或自动化可以选用 `ChatCompletions.from_env()`。两个入口分别读取自己的配置，不会跨来源回退。下面的环境变量仅影响当前 Shell 及其启动的子进程。可选的 `OSMEMORY_REASONING_EFFORT` 控制推理强度。
 
 ```bash
-cd /home/xirro/osmemory
 read -r -p '模型 API 完整 URL > ' OSMEMORY_API_URL
 read -r -p '模型名 > ' OSMEMORY_MODEL
 read -r -s -p 'API Key > ' OSMEMORY_API_KEY

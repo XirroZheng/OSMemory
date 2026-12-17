@@ -62,6 +62,9 @@ def _turn(response, seen):
         clean.append({"type": "function", "id": uid, "function": {"name": fn["name"], "arguments": fn["arguments"]}})
     if clean:
         turn["tool_calls"] = clean
+        # A reasoning model can require this field to resume a tool turn.
+        if isinstance(message.get("reasoning_content"), str):
+            turn["reasoning_content"] = message["reasoning_content"]
     return turn, clean
 
 

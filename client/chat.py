@@ -14,7 +14,7 @@ class ModelError(Exception):
 
 
 class ChatCompletions:
-    def __init__(self, *, url, model, api_key):
+    def __init__(self, *, url, model, api_key, reasoning_effort=None):
         """Use an exact endpoint. Do not forward authorization on redirects."""
         endpoint = urlsplit(url)
         local = endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
@@ -24,6 +24,9 @@ class ChatCompletions:
             raise ValueError("expected a full HTTPS endpoint or a local loopback URL")
         if not model.strip() or not api_key.strip() or not api_key.isascii() or not api_key.isprintable():
             raise ValueError("invalid model or credentials")
+        if reasoning_effort is not None and (not isinstance(reasoning_effort, str) or not reasoning_effort.strip()):
+            raise ValueError("invalid reasoning effort")
+        self.reasoning_effort = reasoning_effort
         self._endpoint = endpoint
         self._key = api_key.strip()
         self.model = model.strip()
@@ -32,22 +35,28 @@ class ChatCompletions:
     def from_env(cls):
         """The host chooses the model and destination. Never infer a provider from the key."""
         return cls(url=os.environ["OSMEMORY_API_URL"], model=os.environ["OSMEMORY_MODEL"],
-                   api_key=os.environ["OSMEMORY_API_KEY"])
+                   api_key=os.environ["OSMEMORY_API_KEY"],
+                   reasoning_effort=os.environ.get("OSMEMORY_REASONING_EFFORT"))
 
     @classmethod
     def from_profile(cls, name="main", *, model=None):
         """Load exactly one user profile, optionally overriding its model for this call."""
         from .configure import credentials
-        url, default_model, key = credentials(name)
-        return cls(url=url, model=default_model if model is None else model, api_key=key)
+        url, default_model, key, effort = credentials(name)
+        return cls(url=url, model=default_model if model is None else model,
+                   api_key=key, reasoning_effort=effort)
 
     def complete(self, messages, definitions, *, timeout):
         use_responses = self._endpoint.path.rstrip("/").endswith("/responses")
         request = {"model": self.model, "stream": False}
         if use_responses:
             request.update(responses.request_fields(messages, definitions))
+            if self.reasoning_effort is not None:
+                request["reasoning"] = {"effort": self.reasoning_effort}
         else:
             request["messages"] = messages
+            if self.reasoning_effort is not None:
+                request["reasoning_effort"] = self.reasoning_effort
             if definitions:
                 request["tools"] = [{"type": "function", "function": spec} for spec in definitions]
         body = json.dumps(request, ensure_ascii=False, allow_nan=False).encode()
