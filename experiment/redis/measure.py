@@ -25,7 +25,7 @@ from memory.trials import ArchivedTrial, Trial, record_trial
 GRID = list(itertools.product([10, 50, 100], [50, 100, 200, 400]))
 REF = 5
 TRAIN = ("R1", "R2", "R3", "R4")
-TEST = ("R5", "R6")
+TEST = ("R7", "R8", "R9", "R10")
 BLOCKS = (1, 2, 3)
 FIELDS = ["linux.cgroup.cpu." + x for x in ("max", "weight", "stat", "pressure")]
 
@@ -131,8 +131,9 @@ def jobs(mode, cap, seed):
         for rate in range(40000, 540001, 40000):
             yield 0, "C", rate, 0, REF
         return
-    rates = (cap // 2, cap * 4 // 5, cap * 13 // 20)
-    workloads = [(w, rates[i // 2], i % 2) for i, w in enumerate(TRAIN + TEST)]
+    # Sources and targets are collected separately. A test workload never joins the archive of sources.
+    names, rates = (TRAIN, (50, 80)) if mode == "sources" else (TEST, (55, 75))
+    workloads = [(w, cap * rates[i // 2] // 100, i % 2) for i, w in enumerate(names)]
     if mode == "profile":
         for workload in workloads:
             yield 0, *workload, REF
@@ -326,7 +327,7 @@ def run(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("ladder", "profile", "matrix"))
+    p.add_argument("mode", choices=("ladder", "sources", "profile", "matrix"))
     p.add_argument("output", type=Path)
     p.add_argument("--load", type=Path, required=True)
     p.add_argument("--redis", type=Path, required=True)
@@ -341,7 +342,7 @@ if __name__ == "__main__":
         not args.cap
         or any(
             not 5 <= rate <= 1_000_000 or rate % 5
-            for _, _, rate, _, _ in jobs("profile", args.cap, args.seed)
+            for _, _, rate, _, _ in jobs(args.mode, args.cap, args.seed)
         )
     ):
         p.error("choose --cap yielding valid GET rates (multiples of 5 up to 1000000)")
