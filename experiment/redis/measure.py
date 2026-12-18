@@ -14,14 +14,19 @@ import tempfile
 import time
 import uuid
 from contextlib import ExitStack
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
 import collection
-from memory.trials import Trial, record_trial
+from memory.store import sync
+from memory.trials import ArchivedTrial, Trial, record_trial
 
 GRID = list(itertools.product([10, 50, 100], [50, 100, 200, 400]))
 REF = 5
+TRAIN = ("R1", "R2", "R3", "R4")
+TEST = ("R5", "R6")
+BLOCKS = (1, 2, 3)
 FIELDS = ["linux.cgroup.cpu." + x for x in ("max", "weight", "stat", "pressure")]
 
 
@@ -121,35 +126,29 @@ def preload(sock):
                     raise RuntimeError("preload failed")
 
 
-def jobs(mode, cap, blocks):
+def jobs(mode, cap, seed):
     if mode == "ladder":
         for rate in range(40000, 540001, 40000):
             yield 0, "C", rate, 0, REF
         return
-    workloads = [
-        ("R1", cap // 2, 0),
-        ("R2", cap // 2, 1),
-        ("R3", cap * 4 // 5, 0),
-        ("R4", cap * 4 // 5, 1),
-    ]
-    if mode in ("midpoint", "midprofile"):
-        workloads = [("R5", cap * 13 // 20, 0), ("R6", cap * 13 // 20, 1)]
-    if mode in ("profile", "midprofile"):
-        for w in workloads:
-            yield 0, *w, REF
+    rates = (cap // 2, cap * 4 // 5, cap * 13 // 20)
+    workloads = [(w, rates[i // 2], i % 2) for i, w in enumerate(TRAIN + TEST)]
+    if mode == "profile":
+        for workload in workloads:
+            yield 0, *workload, REF
         return
-    grid = range(len(GRID))
-    if mode == "confirm":
-        workloads = [("R6", cap * 13 // 20, 1)]
-        grid = [2, 3, 6, 7, 10, 11]
-    if mode == "pilot":
-        workloads = workloads[::3]
-        grid = [0, 3, 5, 8, 11]
-    for b in range(1, blocks + 1):
-        block = [(*w, i) for w in workloads for i in grid]
-        random.Random(971 + b).shuffle(block)
+    for b in BLOCKS:
+        block = [(*w, i) for w in workloads for i in range(len(GRID))]
+        random.Random(seed + b).shuffle(block)
         for item in block:
             yield b, *item
+
+
+def trial_digest(samples):
+    """Bind one workload's results and endpoint IDs, independent of read order."""
+    rows = sorted(samples, key=lambda s: s.trial.trial_id)
+    payload = json.dumps([asdict(s) for s in rows], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def counters(ctx, group):
@@ -194,6 +193,11 @@ def run(args):
     root = Path(collection.__file__).resolve().parents[1]
     files = [Path(__file__), Path(__file__).with_name("load.c"), args.load, args.redis]
     env = {
+        "stage": args.mode,
+        "cap": args.cap,
+        "warm": args.warm,
+        "seconds": args.seconds,
+        "seed": args.seed,
         "kernel": platform.release(),
         "python": sys.version,
         "os": platform.freedesktop_os_release()["PRETTY_NAME"],
@@ -223,7 +227,9 @@ def run(args):
         },
         "args": sys.argv,
     }
-    (out / "environment.json").write_text(json.dumps(env, indent=2))
+    samples = {}
+    manifest = out / "environment.json"
+    manifest.write_text(json.dumps(env, indent=2))
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         sock, counter = tmp / "redis.sock", tmp / "counter"
@@ -255,8 +261,7 @@ def run(args):
         preload(sock)
         worker = spawn(bg, args.load, "background", counter)
         results = stack.enter_context((out / "rows.jsonl").open("x"))
-        for b, name, rate, burst, i in jobs(args.mode, args.cap, args.blocks):
-            trial = uuid.uuid4().hex
+        for b, name, rate, burst, i in jobs(args.mode, args.cap, args.seed):
             seed = args.seed + 137 * b
             readback = configure(i)
 
@@ -278,7 +283,7 @@ def run(args):
             ):
                 raise RuntimeError("instance changed")
             row = dict(
-                trial=trial,
+                trial=uuid.uuid4().hex,
                 block=b,
                 workload=name,
                 rate=rate,
@@ -293,9 +298,11 @@ def run(args):
                 old, new = (counters(c, g) for c in (pre, post))
                 row[g.name] = {k: v - old[k] for k, v in new.items()}
             row["endpoints"] = [pre["finished_at"], post["started_at"]]
+            trial = trial_result(row)
             row["snapshots"] = record_trial(
-                pre, post, trial_result(row), root=out / "memory", experiment="redis"
+                pre, post, trial, root=out / "memory", experiment="redis"
             )
+            samples.setdefault(name, []).append(ArchivedTrial(trial, *row["snapshots"]))
             print(json.dumps(row), file=results, flush=True)
             print(
                 b,
@@ -312,20 +319,30 @@ def run(args):
                 y["late"] > 0.01 * y["n"] or y["elapsed_s"] > args.seconds + 0.1
             ):
                 break
+    sync(out / "memory")
+    env["trials"] = {w: trial_digest(group) for w, group in samples.items()}
+    manifest.write_text(json.dumps(env, indent=2))
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument(
-        "mode",
-        choices=("ladder", "pilot", "profile", "matrix", "midpoint", "midprofile", "confirm"),
-    )
+    p.add_argument("mode", choices=("ladder", "profile", "matrix"))
     p.add_argument("output", type=Path)
     p.add_argument("--load", type=Path, required=True)
     p.add_argument("--redis", type=Path, required=True)
-    p.add_argument("--cap", type=int, default=200000)
-    p.add_argument("--blocks", type=int, default=3)
+    p.add_argument("--cap", type=int)
     p.add_argument("--warm", type=int, default=1)
-    p.add_argument("--seconds", type=int, default=2)
-    p.add_argument("--seed", type=int, default=117)
-    run(p.parse_args())
+    p.add_argument("--seconds", type=int, default=4)
+    p.add_argument("--seed", type=int, required=True)
+    args = p.parse_args()
+    if not 1 <= args.seconds <= 60 or not 0 <= args.warm <= 60:
+        p.error("load requires 1–60 seconds and 0–60 seconds of warmup")
+    if args.mode != "ladder" and (
+        not args.cap
+        or any(
+            not 5 <= rate <= 1_000_000 or rate % 5
+            for _, _, rate, _, _ in jobs("profile", args.cap, args.seed)
+        )
+    ):
+        p.error("choose --cap yielding valid GET rates (multiples of 5 up to 1000000)")
+    run(args)

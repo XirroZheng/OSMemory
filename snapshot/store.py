@@ -1,12 +1,12 @@
 """One Context per self-contained frame. No discovery, cross-round state or indexes."""
-from collections import defaultdict
-from dataclasses import dataclass
-from datetime import timezone
 import json
+from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 from uuid import uuid4
 
 import model
+
 from . import comparison, log
 
 VERSION = "4.0.0"
@@ -22,36 +22,8 @@ def counts(context):
             "skipped": len(context["skipped"]), "discovered": len(context["selection"]["discovered_ids"])}
 
 
-def _check_targets(context):
-    selection = context["selection"]
-    selectors = selection["selectors"]
-    if "cgroup_targets" not in selectors:
-        return
-    targets = selectors["cgroup_targets"]
-    if not isinstance(targets, list) or not all(isinstance(t, dict) for t in targets):
-        raise ValueError("invalid cgroup targets")
-    identities = [t.get("instance_id") for t in targets]
-    model.check_ids(*identities)
-    expected = set(identities)
-    if len(expected) != len(identities):
-        raise ValueError("duplicate cgroup target")
-    observed = defaultdict(set)
-    for row in context["records"]:
-        key = row["parameter_id"]
-        if key.startswith("linux.cgroup."):
-            target = row["target"]
-            if target["scope"] != "cgroup" or target["instance_id"] not in expected:
-                raise ValueError("observation outside selected cgroups")
-            observed[key].add(target["instance_id"])
-    if selectors.get("cgroup_fields_per_target"):
-        return
-    for key in observed.keys() & selection["resolved_ids"].keys():
-        if observed[key] != expected:
-            raise ValueError(f"incomplete cgroup target coverage: {key}")
-
-
 def utc(text):
-    return model.timestamp(text).astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return model.timestamp(text).astimezone(UTC).isoformat(timespec="microseconds")
 
 
 def stream_id(manifest):
@@ -69,7 +41,6 @@ def _validate(sid, manifest, records):
     context = {key: manifest[key] for key in CONTEXT_FIELDS}
     context["records"] = records
     model.check_context(context)
-    _check_targets(context)
     if manifest["counts"] != counts(context):
         raise ValueError("manifest disagrees with saved observations")
     return context
@@ -77,7 +48,6 @@ def _validate(sid, manifest, records):
 
 def prepare(context, experiment, collection_info):
     model.check_context(context)
-    _check_targets(context)
     model.check_ids(experiment)
     if collection_info is not None and not isinstance(collection_info, dict):
         raise ValueError("invalid collection metadata")

@@ -1,23 +1,31 @@
 """Record complete rounds and reconstruct evidence at exact completion boundaries."""
+import heapq
 from collections import defaultdict
 from datetime import datetime
-import heapq
 
 import model
-from snapshot import comparison, log, store as snapshots
+from snapshot import comparison, log
+from snapshot import store as snapshots
+
 from . import index, store
 from .retention import retention
+
+__all__ = ("changes", "context_at", "contexts_for_frames", "latest_version", "record", "retention", "versions")
 
 
 def record(context: model.Context, *, root=snapshots.DEFAULT_STORE, experiment="manual", collection_info=None):
     prepared = snapshots.prepare(context, experiment, collection_info)
-    manifest = prepared[0]
     with log.open_log(root, write=True, create=True) as journal:
-        seg, sealed = snapshots.publish(journal, prepared)
-        if sealed:
-            index.checkpoint(journal, sealed)
-        if seg["count"] % index.BLOCK == 0:
-            index.checkpoint(journal, seg)
+        return _publish(journal, prepared)
+
+
+def _publish(journal, prepared):
+    manifest = prepared[0]
+    seg, sealed = snapshots.publish(journal, prepared)
+    if sealed:
+        index.checkpoint(journal, sealed)
+    if seg["count"] % index.BLOCK == 0:
+        index.checkpoint(journal, seg)
     return manifest["snapshot_id"], manifest
 
 
@@ -57,8 +65,8 @@ def versions(root, experiment, host_id, *, at=None):
 def _result(experiment, host, scope, instance, at, keys, anchor=None, latest=None):
     fields = {}
     for key in keys:
-        field = dict(latest_attempt=None, last_success=None, latest_failure_since_success=None,
-                     coverage_at_anchor="no_snapshot")
+        field = {"latest_attempt": None, "last_success": None, "latest_failure_since_success": None,
+                 "coverage_at_anchor": "no_snapshot"}
         fields[key] = field
         if anchor is None:
             continue
@@ -76,8 +84,9 @@ def _result(experiment, host, scope, instance, at, keys, anchor=None, latest=Non
                 field["last_success"] = event
             elif entry.status == "read_error":
                 field["latest_failure_since_success"] = event
-    return dict(at=at, experiment_id=experiment, host_id=host, scope=scope, instance_id=instance,
-                anchor=_version(anchor.row) if anchor else None, fields=fields)
+    return {"at": at, "experiment_id": experiment, "host_id": host, "scope": scope,
+            "instance_id": instance, "anchor": _version(anchor.row) if anchor else None,
+            "fields": fields}
 
 
 def _timeline(journal, stream, anchors, wanted, scope, instance, *, reverse):

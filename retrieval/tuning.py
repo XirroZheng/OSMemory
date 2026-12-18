@@ -1,6 +1,7 @@
 """Select measured configurations from source workloads under a per-source row budget."""
 
 from collections import defaultdict
+from collections.abc import Hashable
 from dataclasses import dataclass
 from statistics import median
 
@@ -11,6 +12,12 @@ from memory.trials import ArchivedTrial
 class Evidence:
     metrics: dict
     samples: tuple[ArchivedTrial, ...]
+
+
+@dataclass(frozen=True)
+class SourceSelection:
+    winner: Hashable
+    rows: dict[Hashable, Evidence]
 
 
 def aggregate(trials, *, config_key, blocks):
@@ -61,7 +68,7 @@ def _common_nonwinners(ranked):
     return sorted(eligible, key=priority)
 
 
-def select(tables, *, target, sources, rank, limit, strategy="local"):
+def select(tables, *, target, sources, rank, limit, strategy="local") -> dict[str, SourceSelection]:
     """Keep local winners. The caller orders sources without using target outcomes.
 
     Local fills slots by rank. Cross prioritizes other sources' winners. Common
@@ -91,10 +98,12 @@ def select(tables, *, target, sources, rank, limit, strategy="local"):
         raise ValueError("unknown selection strategy")
     selected = {}
     for w, order in ranked.items():
-        selected[w] = {}
-        for k in dict.fromkeys([order[0], *priority, *order]):
+        winner = order[0]
+        rows = {}
+        for k in dict.fromkeys([winner, *priority, *order]):
             if k in tables[w]:
-                selected[w][k] = tables[w][k]
-                if len(selected[w]) == limit:
+                rows[k] = tables[w][k]
+                if len(rows) == limit:
                     break
+        selected[w] = SourceSelection(winner, rows)
     return selected

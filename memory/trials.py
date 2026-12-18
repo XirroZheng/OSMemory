@@ -5,9 +5,10 @@ from dataclasses import asdict, dataclass
 
 import model
 from snapshot import log
+from snapshot import store as snapshots
 
 from . import index
-from .manager import record
+from .manager import _publish
 
 
 @dataclass(frozen=True)
@@ -50,18 +51,15 @@ def record_trial(before, after, trial: Trial, *, root, experiment):
         raise ValueError("invalid trial window")
     data = asdict(trial)
     Trial(**data)
-    pre, _ = record(
-        before,
-        root=root,
-        experiment=experiment,
-        collection_info={"trial": trial.trial_id, "edge": "pre"},
+    first = snapshots.prepare(before, experiment, {"trial": trial.trial_id, "edge": "pre"})
+    pre = first[0]["snapshot_id"]
+    last = snapshots.prepare(
+        after, experiment, {"trial": trial.trial_id, "edge": "post", "before": pre, "result": data}
     )
-    post, _ = record(
-        after,
-        root=root,
-        experiment=experiment,
-        collection_info={"trial": trial.trial_id, "edge": "post", "before": pre, "result": data},
-    )
+    # Exclude retention while the starting frame is still unreferenced.
+    with log.open_log(root, write=True, create=True) as journal:
+        _publish(journal, first)
+        post, _ = _publish(journal, last)
     return pre, post
 
 
@@ -74,13 +72,13 @@ def read_trials(root, *, experiment, workloads, objective):
     with log.open_log(root) as journal:
         rows = {r["snapshot_id"]: r for r in index.rows(journal, experiment=experiment)}
         for sid, row in rows.items():
+            ref = row.get("trial")
+            if not ref or ref["workload"] not in wanted or ref["objective"] != objective:
+                continue
             info = index.read(journal, row).manifest["collection"]
-            if info.get("edge") != "post" or "result" not in info:
-                continue
-            data = info["result"]
-            if data["workload"] not in wanted or data["objective"] != objective:
-                continue
-            trial = Trial(**data)
+            if index.trial_reference(info) != ref:
+                raise ValueError("trial and index disagree")
+            trial = Trial(**info["result"])
             if trial.trial_id in seen:
                 raise ValueError("duplicate trial ID")
             seen.add(trial.trial_id)

@@ -93,13 +93,14 @@ class SelectionTests(TestCase):
         }
         selected = choose(tables, ["C", "B", "A"])
         self.assertEqual(list(selected), ["C", "B", "A"])
-        self.assertEqual(list(selected["A"]), [1, 4])
-        self.assertIs(selected["A"][4], tables["A"][4])
-        self.assertEqual(list(choose(tables, ["B", "C", "A"])["A"]), [1, 3])
+        self.assertEqual({w: s.winner for w, s in selected.items()}, {"A": 1, "B": 3, "C": 4})
+        self.assertEqual(list(selected["A"].rows), [1, 4])
+        self.assertIs(selected["A"].rows[4], tables["A"][4])
+        self.assertEqual(list(choose(tables, ["B", "C", "A"])["A"].rows), [1, 3])
         top2 = choose(tables, ["C", "B", "A"], strategy="local")
-        self.assertEqual(list(top2["A"]), [1, 2])
+        self.assertEqual(list(top2["A"].rows), [1, 2])
         for workload in tables:
-            self.assertEqual(len(selected[workload]), len(top2[workload]))
+            self.assertEqual(len(selected[workload].rows), len(top2[workload].rows))
 
     def test_duplicate_or_unmeasured_winner_falls_back_to_local_rank(self):
         tables = {
@@ -108,12 +109,12 @@ class SelectionTests(TestCase):
             "C": table({4: 3}),
         }
         selected = choose(tables, ["B", "C", "A"])
-        self.assertEqual(list(selected["A"]), [1, 2])
-        self.assertEqual(list(selected["B"]), [1])
-        self.assertEqual(list(selected["C"]), [4])
+        self.assertEqual(list(selected["A"].rows), [1, 2])
+        self.assertEqual(list(selected["B"].rows), [1])
+        self.assertEqual(list(selected["C"].rows), [4])
         for limit in (1, 2, 4):
             single = choose({"A": tables["A"]}, ["A"], limit=limit)
-            self.assertEqual(list(single["A"]), [1, 2, 3][:limit])
+            self.assertEqual(list(single["A"].rows), [1, 2, 3][:limit])
 
     def test_common_nonwinner_uses_worst_rank_then_sum_and_id(self):
         tables = {
@@ -124,11 +125,12 @@ class SelectionTests(TestCase):
         for order in (["A", "B", "C"], ["C", "A", "B"]):
             selected = choose(tables, order, strategy="common", limit=4)
             for w in order:
-                self.assertEqual(list(selected[w]), [0 if w == "A" else 4, 2, 3, 1])
-                self.assertIs(selected[w][2], tables[w][2])
+                self.assertEqual(selected[w].winner, 0 if w == "A" else 4)
+                self.assertEqual(list(selected[w].rows), [selected[w].winner, 2, 3, 1])
+                self.assertIs(selected[w].rows[2], tables[w][2])
         # Tied worst ranks and sums are resolved by configuration ID.
         x = {"A": table({0: 1, 1: 2, 2: 3}), "B": table({0: 1, 2: 2, 1: 3})}
-        self.assertEqual(list(choose(x, x, strategy="common")["A"]), [0, 1])
+        self.assertEqual(list(choose(x, x, strategy="common")["A"].rows), [0, 1])
 
     def test_common_rejects_missing_or_winning_candidates(self):
         tables = {"A": table({1: 1, 2: 2, 3: 3}), "B": table({2: 1, 1: 2, 4: 3})}

@@ -2,9 +2,9 @@
 
 No dependencies on collection, snapshots or history storage.
 """
+import math
 from collections.abc import Iterator
 from datetime import datetime
-import math
 from typing import Literal, NotRequired, TypedDict
 from uuid import UUID
 
@@ -91,8 +91,8 @@ def source(reader: str, locator, field: str | None = None, unit: str | None = No
 
 def timestamp(text):
     """Require an offset, leaving the supplied timestamp unchanged in the context."""
-    if not isinstance(text, str):
-        raise ValueError("timestamp must be a string")
+    if not _text(text):
+        raise ValueError("timestamp must be a nonempty string")
     dt = datetime.fromisoformat(text)
     if dt.tzinfo is None:
         raise ValueError("timestamp requires a UTC offset")
@@ -197,6 +197,36 @@ def _check_selection(selection, covered, observed):
         raise ValueError("selection disagrees with observations")
 
 
+def _check_targets(selection, seen):
+    """Validate declared multi-target scopes against this round's observation keys."""
+    selectors = selection["selectors"]
+    for name, targets in selectors.items():
+        if not isinstance(name, str) or not name.endswith("_targets"):
+            continue
+        scope = name.removesuffix("_targets")
+        if not isinstance(targets, list) or not all(isinstance(t, dict) for t in targets):
+            raise ValueError(f"invalid {scope} targets")
+        identities = [t.get("instance_id") for t in targets]
+        check_ids(scope, *identities)
+        expected = set(identities)
+        if len(expected) != len(identities):
+            raise ValueError(f"duplicate {scope} target")
+        observed = {}
+        for key, _, _, actual, instance_id in seen:
+            if actual != scope:
+                if key.startswith(f"linux.{scope}."):
+                    raise ValueError(f"wrong target scope for {key}")
+                continue
+            if instance_id not in expected:
+                raise ValueError(f"observation outside selected {scope} targets")
+            observed.setdefault(key, set()).add(instance_id)
+        if selectors.get(f"{scope}_fields_per_target") is True:
+            continue
+        for key in observed.keys() & selection["resolved_ids"].values():
+            if observed[key] != expected:
+                raise ValueError(f"incomplete {scope} target coverage: {key}")
+
+
 def context(observer: Observer, records: list[Reading | ReadError], skipped: list[Skipped],
             issues: dict[str, str], *, selection: Selection, started_at: str, finished_at: str) -> Context:
     """Check the complete round, including interactions between records and skipped requests."""
@@ -204,12 +234,11 @@ def context(observer: Observer, records: list[Reading | ReadError], skipped: lis
             or not _text(observer["host_id"]) or not _text(observer["boot_id"])
             or str(UUID(observer["boot_id"])) != observer["boot_id"]):
         raise ValueError("invalid observer identity")
-    if not isinstance(records, list) or not isinstance(skipped, list) or not isinstance(issues, dict):
+    if (not isinstance(records, list) or not isinstance(skipped, list) or not isinstance(issues, dict)
+            or any(not _text(k) or not isinstance(v, str) for k, v in issues.items())):
         raise ValueError("invalid observation context")
     if timestamp(started_at) > timestamp(finished_at):
         raise ValueError("invalid sampling interval")
-    if any(not _text(k) or not isinstance(v, str) for k, v in issues.items()):
-        raise ValueError("invalid source issue")
     missing, seen = set(), set()
     for item in skipped:
         if (not isinstance(item, dict) or not Skipped.__required_keys__ <= item.keys()
@@ -228,6 +257,7 @@ def context(observer: Observer, records: list[Reading | ReadError], skipped: lis
         observed.add(key[0])
         partial |= row["status"] == "read_error"
     _check_selection(selection, observed | missing, observed)
+    _check_targets(selection, seen)
     return Context(observer=observer, records=records, skipped=skipped, issues=issues,
                    selection=selection, started_at=started_at, finished_at=finished_at,
                    status="partial" if partial else "complete")

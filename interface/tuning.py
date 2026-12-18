@@ -4,23 +4,23 @@
 def render_history(selected, *, labels, describe, values, mask=None):
     """Preserve the caller's menu order, independent of rank and retrieval priority."""
     lines, trace = [], []
-    for workload, items in selected.items():
-        if not items or not items.keys() <= labels.keys():
-            raise ValueError("each source needs evidence with known menu labels")
-        winner = next(iter(items))
+    for workload, source in selected.items():
+        if source.winner not in source.rows or not source.rows.keys() <= labels.keys():
+            raise ValueError("each source needs a selected winner and known menu labels")
         lines.append(f"Source {describe(workload)}")
         for key, label in labels.items():
-            if key not in items:
+            if key not in source.rows:
                 continue
-            evidence = items[key]
-            hidden = mask is not None and key != winner
+            evidence = source.rows[key]
+            is_winner = key == source.winner
+            hidden = mask is not None and not is_winner
             content = mask if hidden else values(evidence.metrics)
-            lines.append(("*" if key == winner else "") + label + " " + content)
+            lines.append(("*" if is_winner else "") + label + " " + content)
             trace.append(
                 {
                     "source": workload,
                     "config": key,
-                    "winner": key == winner,
+                    "winner": is_winner,
                     "hidden": hidden,
                     "trials": [s.trial.trial_id for s in evidence.samples],
                     "snapshots": [[s.before, s.after] for s in evidence.samples],

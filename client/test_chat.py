@@ -71,6 +71,22 @@ class ChatTests(TestCase):
         self.assertEqual(result["model"], "m-1")
         self.assertEqual(result["usage"], {"prompt_tokens": 9})
 
+    def test_text_reply_checks_provider_shape_and_omits_reasoning(self):
+        client = ChatCompletions(url="https://example.org/v1/chat/completions",
+                                 model="m", api_key="fixture")
+        message = {"content": "A", "reasoning_content": "private"}
+        choice = {"message": message, "finish_reason": "stop"}
+        reply = {"model": "m1", "choices": [choice]}
+        with patch.object(client, "complete", return_value=reply) as complete:
+            self.assertEqual(client.complete_text("hello", timeout=3),
+                             {"model": "m1", "raw": "A", "finish": "stop", "usage": {}})
+            for bad in (None, {}, dict(reply, choices=[]), dict(reply, choices=[choice, choice]),
+                        dict(reply, usage=1), dict(reply, model=""),
+                        dict(reply, choices=[dict(choice, message={"content": 123})])):
+                complete.return_value = bad
+                with self.assertRaisesRegex(ModelError, "invalid_response"):
+                    client.complete_text("hello", timeout=3)
+
     def test_stream_rejects_truncation_or_invalid_events(self):
         first = b'data: {"model":"x","choices":[{"index":0,"delta":{"content":"A"}}]}\n'
         end = b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n'

@@ -3,7 +3,9 @@ from collections import defaultdict
 from datetime import timedelta
 
 import model
-from snapshot import log, store as snapshots
+from snapshot import log
+from snapshot import store as snapshots
+
 from . import index, store
 
 
@@ -60,6 +62,8 @@ def _plan(journal, experiment, cutoff, keep_last, protect, max_bytes):
         baseline = set()
         if keep_last and len(rows) > keep_last and rows[-1]["finished_at"] < cutoff:
             baseline = _baseline(journal, rows, cutoff)
+        # A valid result always finishes after its start on this host.
+        starts = set()
         for i, row in enumerate(rows):
             sid = row["snapshot_id"]
             item = {k: row[k] for k in ("snapshot_id", "host_id", "boot_id", "finished_at", "length")}
@@ -72,16 +76,23 @@ def _plan(journal, experiment, cutoff, keep_last, protect, max_bytes):
                 reason = "within_retention"
             elif sid in baseline:
                 reason = "boundary_baseline"
+            elif sid in starts:
+                reason = "trial_start"
             else:
                 candidates.append(item)
                 continue
             retained.append(dict(item, reason=reason))
+            starts.discard(sid)
+            if "trial" in row:
+                starts.add(row["trial"]["before"])
+        if starts:
+            raise ValueError("missing or mismatched trial endpoint")
     if unknown:
         raise ValueError("protected snapshot unavailable in this experiment")
-    return dict(experiment_id=experiment, before=cutoff, keep_last_per_host=keep_last,
-                candidates=candidates, retained=retained,
-                candidate_bytes=sum(c["length"] for c in candidates), max_bytes=max_bytes,
-                retained_bytes=sum(c["length"] for c in retained))
+    return {"experiment_id": experiment, "before": cutoff, "keep_last_per_host": keep_last,
+            "candidates": candidates, "retained": retained, "max_bytes": max_bytes,
+            "candidate_bytes": sum(c["length"] for c in candidates),
+            "retained_bytes": sum(c["length"] for c in retained)}
 
 
 def _retained(journal, seg, remove):

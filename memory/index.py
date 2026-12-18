@@ -6,21 +6,38 @@ import warnings
 import zlib
 
 import model
-from snapshot import log, store as snapshots
+from snapshot import log
+from snapshot import store as snapshots
 from snapshot.store import utc
 
 BLOCK = 16
-VERSION = 1
+VERSION = 2
+
+
+def trial_reference(info):
+    """Index trial links and source filters, never results or configuration values."""
+    if info.get("edge") != "post" or "result" not in info:
+        return None
+    result = info["result"]
+    try:
+        ref = {"before": info["before"], "workload": result["workload"], "objective": result["objective"]}
+    except (KeyError, TypeError) as exc:
+        raise ValueError("invalid trial reference") from exc
+    model.check_ids(*ref.values())
+    return ref
 
 
 def _summary(archive):
     m = archive.manifest
     fields = ("snapshot_id", "experiment_id", "status", "snapshot_version", "counts")
-    return {**{k: m[k] for k in fields}, **m["observer"], "started_at": utc(m["started_at"]),
-            "finished_at": utc(m["finished_at"]), "snapshot_digest": archive.digest,
-            "last_observed": max((utc(r["observed_at"]) for r in archive.context["records"]),
-                                 default=utc(m["finished_at"])),
-            "offset": archive.offset, "length": len(archive.frame)}
+    row = {**{k: m[k] for k in fields}, **m["observer"], "started_at": utc(m["started_at"]),
+           "finished_at": utc(m["finished_at"]), "snapshot_digest": archive.digest,
+           "last_observed": max((utc(r["observed_at"]) for r in archive.context["records"]),
+                                default=utc(m["finished_at"])),
+           "offset": archive.offset, "length": len(archive.frame)}
+    if ref := trial_reference(m["collection"]):
+        row["trial"] = ref
+    return row
 
 
 def _blocks(archives):
@@ -58,7 +75,7 @@ def materialize(journal, seg, *, persist=False, rebuild=False):
     journal.check(seg)
     item = None if rebuild else _load(journal, seg)
     if item is None:
-        item = dict(version=VERSION, id=seg["id"], count=0, end=0, chain="", blocks=[])
+        item = {"version": VERSION, "id": seg["id"], "count": 0, "end": 0, "chain": "", "blocks": []}
     previous = item["count"]
     if previous == seg["count"]:
         return item["blocks"], previous
@@ -117,6 +134,7 @@ def segments(journal, *, experiment=None, host_id=None, boot_id=None, since=None
 def groups(selected):
     """Only overlapping time ranges need to be sorted together, including late arrivals."""
     group = []
+    high = None
     for seg in sorted(selected, key=lambda s: s["low"]):
         if group and seg["low"] > high:
             yield group

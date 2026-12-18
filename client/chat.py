@@ -98,6 +98,26 @@ class ChatCompletions:
         return cls(url=url, model=default_model if model is None else model,
                    api_key=key, reasoning_effort=effort)
 
+    def complete_text(self, prompt, *, timeout, stream=False):
+        """Return a single text reply without provider-specific fields or reasoning."""
+        reply = self.complete([{"role": "user", "content": prompt}], [], timeout=timeout, stream=stream)
+        try:
+            [choice] = reply["choices"]
+            name = reply["model"]
+            finish = choice["finish_reason"]
+            message = choice["message"]
+            content = message["content"]
+            usage = reply.get("usage")
+            if (not isinstance(name, str) or not name.strip()
+                    or not isinstance(finish, str) or not finish
+                    or message.get("tool_calls")
+                    or (content is not None and not isinstance(content, str))
+                    or (usage is not None and not isinstance(usage, dict))):
+                raise ModelError("invalid_response")
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise ModelError("invalid_response") from None
+        return {"model": name, "raw": content or "", "finish": finish, "usage": usage or {}}
+
     def complete(self, messages, definitions, *, timeout, stream=False):
         use_responses = self._endpoint.path.rstrip("/").endswith("/responses")
         if stream and (use_responses or definitions):
@@ -137,7 +157,7 @@ class ChatCompletions:
             raise ModelError("timeout") from None
         except (OSError, HTTPException):
             raise ModelError("network_error") from None
-        except (ValueError, RecursionError):
+        except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
             raise ModelError("invalid_response") from None
         finally:
             conn.close()
