@@ -1,7 +1,7 @@
 """Render selected data for the model. Keep source identifiers in a separate audit trail."""
 
 
-def render_history(selected, *, labels, describe, values, mask=None):
+def render_history(selected, *, labels, describe, values, hidden_keys=(), mask="?"):
     """Preserve the caller's menu order, independent of rank and retrieval priority."""
     lines, trace = [], []
     for workload, source in selected.items():
@@ -13,7 +13,7 @@ def render_history(selected, *, labels, describe, values, mask=None):
                 continue
             evidence = source.rows[key]
             is_winner = key == source.winner
-            hidden = mask is not None and not is_winner
+            hidden = key in hidden_keys
             content = mask if hidden else values(evidence.metrics)
             lines.append(("*" if is_winner else "") + label + " " + content)
             trace.append(

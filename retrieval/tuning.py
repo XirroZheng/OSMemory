@@ -56,24 +56,8 @@ def aggregate(trials, *, config_key, blocks):
     return tables
 
 
-def _common_nonwinners(ranked):
-    """Prefer a low worst rank, then a low rank sum, across all sources."""
-    ranks = {w: {k: pos for pos, k in enumerate(order, 1)} for w, order in ranked.items()}
-    eligible = set.intersection(*(set(order[1:]) for order in ranked.values()))
-
-    def priority(k):
-        positions = [source[k] for source in ranks.values()]
-        return max(positions), sum(positions), k
-
-    return sorted(eligible, key=priority)
-
-
-def select(tables, *, target, sources, rank, limit, strategy="local") -> dict[str, SourceSelection]:
-    """Keep local winners. The caller orders sources without using target outcomes.
-
-    Local fills slots by rank. Cross prioritizes other sources' winners. Common
-    requires a shared set of non-winners, with no substitution of missing rows.
-    """
+def select(tables, *, target, sources, rank, limit) -> dict[str, SourceSelection]:
+    """Take each source's best rows in the source order supplied by the caller."""
     sources = tuple(sources)
     if target in tables or target in sources:
         raise ValueError("target must be held out")
@@ -81,29 +65,11 @@ def select(tables, *, target, sources, rank, limit, strategy="local") -> dict[st
         raise ValueError("expected each source exactly once")
     if type(limit) is not int or limit < 1:
         raise ValueError("positive row budget required")
-    ranked = {}
-    for w in sources:
-        if not tables[w]:
-            raise ValueError(f"no evidence for {w}")
-        ranked[w] = sorted(tables[w], key=lambda k: (rank(tables[w][k].metrics), k))
-    if strategy == "local":
-        priority = []
-    elif strategy == "cross":
-        priority = [order[0] for order in ranked.values()]
-    elif strategy == "common":
-        priority = _common_nonwinners(ranked)
-        if len(priority) < limit - 1:
-            raise ValueError("insufficient shared non-winners for the requested budget")
-    else:
-        raise ValueError("unknown selection strategy")
     selected = {}
-    for w, order in ranked.items():
-        winner = order[0]
-        rows = {}
-        for k in dict.fromkeys([winner, *priority, *order]):
-            if k in tables[w]:
-                rows[k] = tables[w][k]
-                if len(rows) == limit:
-                    break
-        selected[w] = SourceSelection(winner, rows)
+    for w in sources:
+        table = tables[w]
+        if not table:
+            raise ValueError("empty source")
+        order = sorted(table, key=lambda k: (rank(table[k].metrics), k))
+        selected[w] = SourceSelection(order[0], {k: table[k] for k in order[:limit]})
     return selected

@@ -73,71 +73,19 @@ def table(scores):
     return {key: Evidence({"loss": loss}, ()) for key, loss in scores.items()}
 
 
-def choose(tables, sources, *, limit=2, strategy="cross"):
-    return select(
-        tables,
-        target="T",
-        sources=sources,
-        rank=itemgetter("loss"),
-        limit=limit,
-        strategy=strategy,
-    )
+def choose(tables, sources, *, limit=2):
+    return select(tables, target="T", sources=sources, rank=itemgetter("loss"), limit=limit)
 
 
 class SelectionTests(TestCase):
-    def test_other_winners_follow_relevance_but_scores_are_local(self):
-        tables = {
-            "A": table({1: 1, 2: 2, 3: 30, 4: 40}),
-            "B": table({1: 9, 3: 2}),
-            "C": table({1: 8, 4: 3}),
-        }
-        selected = choose(tables, ["C", "B", "A"])
-        self.assertEqual(list(selected), ["C", "B", "A"])
-        self.assertEqual({w: s.winner for w, s in selected.items()}, {"A": 1, "B": 3, "C": 4})
-        self.assertEqual(list(selected["A"].rows), [1, 4])
-        self.assertIs(selected["A"].rows[4], tables["A"][4])
-        self.assertEqual(list(choose(tables, ["B", "C", "A"])["A"].rows), [1, 3])
-        top2 = choose(tables, ["C", "B", "A"], strategy="local")
-        self.assertEqual(list(top2["A"].rows), [1, 2])
-        for workload in tables:
-            self.assertEqual(len(selected[workload].rows), len(top2[workload].rows))
-
-    def test_duplicate_or_unmeasured_winner_falls_back_to_local_rank(self):
-        tables = {
-            "A": table({3: 9, 2: 9, 1: 1}),
-            "B": table({1: 2}),
-            "C": table({4: 3}),
-        }
-        selected = choose(tables, ["B", "C", "A"])
-        self.assertEqual(list(selected["A"].rows), [1, 2])
-        self.assertEqual(list(selected["B"].rows), [1])
-        self.assertEqual(list(selected["C"].rows), [4])
+    def test_local_ranking_budget_and_ties(self):
+        tables = {"A": table({3: 9, 2: 9, 1: 1}), "B": table({4: 3})}
         for limit in (1, 2, 4):
-            single = choose({"A": tables["A"]}, ["A"], limit=limit)
-            self.assertEqual(list(single["A"].rows), [1, 2, 3][:limit])
-
-    def test_common_nonwinner_uses_worst_rank_then_sum_and_id(self):
-        tables = {
-            "A": table({0: 1, 1: 2, 2: 3, 3: 4, 4: 5}),
-            "B": table({4: 1, 2: 2, 3: 3, 0: 4, 1: 5}),
-            "C": table({4: 1, 1: 2, 3: 3, 2: 4, 0: 5}),
-        }
-        for order in (["A", "B", "C"], ["C", "A", "B"]):
-            selected = choose(tables, order, strategy="common", limit=4)
-            for w in order:
-                self.assertEqual(selected[w].winner, 0 if w == "A" else 4)
-                self.assertEqual(list(selected[w].rows), [selected[w].winner, 2, 3, 1])
-                self.assertIs(selected[w].rows[2], tables[w][2])
-        # Tied worst ranks and sums are resolved by configuration ID.
-        x = {"A": table({0: 1, 1: 2, 2: 3}), "B": table({0: 1, 2: 2, 1: 3})}
-        self.assertEqual(list(choose(x, x, strategy="common")["A"].rows), [0, 1])
-
-    def test_common_rejects_missing_or_winning_candidates(self):
-        tables = {"A": table({1: 1, 2: 2, 3: 3}), "B": table({2: 1, 1: 2, 4: 3})}
-        with self.assertRaisesRegex(ValueError, "insufficient shared"):
-            choose(tables, tables, strategy="common")
-        with self.assertRaisesRegex(ValueError, "unknown selection"):
-            choose(tables, tables, strategy="other")
+            selected = choose(tables, ["B", "A"], limit=limit)
+            self.assertEqual(list(selected), ["B", "A"])
+            self.assertEqual(selected["A"].winner, 1)
+            self.assertEqual(list(selected["A"].rows), [1, 2, 3][:limit])
+            self.assertIs(selected["B"].rows[4], tables["B"][4])
 
     def test_invalid_sources_or_budget(self):
         tables = {"A": table({1: 3})}

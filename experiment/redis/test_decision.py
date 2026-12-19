@@ -1,6 +1,7 @@
-"""Blinding, provenance and paired comparisons for the Redis tuning experiment."""
+"""Checks for transfer, sequential feedback and censored time to target."""
 
 import json
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,35 +10,28 @@ from unittest.mock import Mock, patch
 
 from client.chat import ModelError
 from memory.trials import ArchivedTrial
+from retrieval.tuning import Evidence
 
 from . import decision
-from .decision import BASE, MODES, dataset_id, load_tables, plans, run_round
-from .measure import (
-    FIELDS,
-    GRID,
-    METRICS,
-    REF,
-    TEST,
-    TRAIN,
-    check_settings,
-    jobs,
-    trial_digest,
-    trial_result,
-)
-from .scoring import answer, best, evaluate, paired_results
+from .dataset import load
+from .decision import freeze, plans, trajectory
+from .measure import FIELDS, GRID, METRICS, REF, TEST, TRAIN, check_settings, jobs, trial_digest, trial_result
+from .scoring import baselines, compare, evaluate, random_search
+from .search import MODES, decode, next_prompt, plan
 
 
 def row(task, i, b):
     period, weight = GRID[i]
+    index = (TRAIN + TEST).index(task)
     return {
         "trial": f"private-{task}-{i}-{b}",
         "workload": task,
-        "rate": {1: 120000, 2: 120000, 3: 192000, 4: 192000, 5: 156000, 6: 156000}[int(task[1])],
-        "burst": task in ("R2", "R4", "R6"),
+        "rate": (120000, 192000, 132000, 180000)[index // 2],
+        "burst": index % 2,
         "config": i,
         "settings": {"cpu.max": f"{600 * period} {1000 * period}", "cpu.weight": str(weight)},
         "block": b,
-        "p99": 1 + abs(i - (int(task[1]) - 1) * 2),
+        "p99": 1 + abs(i - index * 2),
         "late": 0,
         "n": 1000,
         "progress": [4000] * 20,
@@ -46,31 +40,30 @@ def row(task, i, b):
     }
 
 
+def sample(w, i, block):
+    return ArchivedTrial(trial_result(row(w, i, block)), "pre", "post")
+
+
 class MeasurementTests(TestCase):
     def test_design(self):
         matrix = list(jobs("matrix", 240000, 11))
-        self.assertEqual(len(set(matrix)), 216)
+        self.assertEqual(len(set(matrix)), 144)
         self.assertEqual(sorted(matrix), sorted(jobs("matrix", 240000, 13)))
         self.assertNotEqual(matrix, list(jobs("matrix", 240000, 13)))
         profile = list(jobs("profile", 240000, 17))
-        self.assertEqual(len(profile), 6)
-        self.assertEqual(profile[-1], (0, "R6", 156000, 1, REF))
+        self.assertEqual([r[2] for r in profile], [132000, 132000, 180000, 180000])
+        self.assertEqual({r[1] for r in jobs("sources", 240000, 12)}, set(TRAIN))
+        self.assertFalse(set(TRAIN) & set(TEST))
         self.assertEqual(GRID[REF], (50, 100))
-        sample = trial_result(row("R1", 0, 1))
-        self.assertEqual([sample.metrics[k] for k in METRICS], [1, 100, 4000, 50, 50])
+        trial = trial_result(row("R1", 0, 1))
+        self.assertEqual([trial.metrics[k] for k in METRICS], [1, 100, 4000, 50, 50])
 
     def test_readback_and_invalid_measurements(self):
         raw = row("R1", REF, 1)
-        ctx = {
-            "records": [
-                {
-                    "target": {"locator": {"path": "/unit/redis"}},
-                    "parameter_id": key,
-                    "value": value,
-                }
-                for key, value in zip(FIELDS[:2], raw["settings"].values(), strict=True)
-            ]
-        }
+        ctx = {"records": [
+            {"target": {"locator": {"path": "/unit/redis"}}, "parameter_id": key, "value": value}
+            for key, value in zip(FIELDS[:2], raw["settings"].values(), strict=True)
+        ]}
         check_settings(ctx, raw["settings"])
         ctx["records"][0]["value"] = "max 100000"
         with self.assertRaises(ValueError):
@@ -80,238 +73,174 @@ class MeasurementTests(TestCase):
                 trial_result({**raw, **changes})
 
 
+def reply(letter):
+    return dict(raw=letter, model="version", finish="stop", usage={"prompt_tokens": 30})
+
+
 class BlindTest(TestCase):
     def setUp(self):
         self.data = Path(self.enterContext(TemporaryDirectory()))
-        self.grid = [
-            row(w, i, b) for w in TRAIN + TEST for i in range(len(GRID)) for b in (1, 2, 3)
-        ]
-        self.profiles = [row(w, REF, 0) for w in TRAIN + TEST]
+        self.samples = {}
+        for stage, names in (("profile", TEST), ("matrix", TEST), ("sources", TRAIN)):
+            folder = self.data / stage
+            folder.mkdir()
+            self.samples[stage] = []
+            manifest = dict(stage=stage, seed=len(stage), cap=240000, warm=1, seconds=4,
+                            git="v", status="", boot="b", kernel="k", python="p", sha256={}, trials={})
+            for w in names:
+                records = ([sample(w, REF, 0)] if stage == "profile" else
+                           [sample(w, i, b) for b in (1, 2, 3) for i in range(len(GRID))])
+                self.samples[stage].extend(records)
+                manifest["trials"][w] = trial_digest(records)
+            (folder / "environment.json").write_text(json.dumps(manifest))
+        reader = self.enterContext(patch("experiment.redis.dataset.MemoryReader"))
+        reader.side_effect = lambda root: Mock(trials=Mock(return_value=self.samples[root.parent.name]))
+        self.sources, self.profiles, self.targets, self.dataset = load(self.data)
+        self.item = plan("R7", 11, "full", self.sources, self.profiles["R7"])
+        self.request = dict(expected_model="version", timeout=4, stream=True)
 
-        def trials(reader, *, experiment, workloads, objective):
-            stage = reader._root.parent.name
-            rows = {
-                "matrix": self.grid,
-                "profile": self.profiles,
-            }[stage]
-            return [
-                ArchivedTrial(trial_result(r), "secret-pre", "secret-post")
-                for r in rows
-                if r["workload"] in workloads
-            ]
+    def test_target_grid_is_sealed(self):
+        args = (self.sources, self.profiles, TEST, MODES, [11, 23])
+        initial = list(plans(*args))
+        self.targets["R7"][1].metrics["p99_ms"] = 123456789
+        self.assertEqual(initial, list(plans(*args)))
+        self.assertEqual(len(initial), 32)
+        for arm in initial:
+            self.assertNotRegex(arm["prefix"], r"private-|R[0-9]|123456789")
+            self.assertFalse(any(e["source"] in TEST for e in arm["evidence"]))
 
-        self.enterContext(patch.object(decision.MemoryReader, "trials", trials))
-        for seed, stage in enumerate(("matrix", "profile")):
-            root = self.data / stage
-            root.mkdir()
-            reader = decision.MemoryReader(root / "memory")
-            env = {
-                "stage": stage,
-                "cap": 240000,
-                "seconds": 4,
-                "warm": 1,
-                "boot": "b",
-                "kernel": "k",
-                "git": "rev",
-                "status": "",
-                "python": "3.12",
-                "sha256": {},
-                "seed": seed,
-            }
-            env["trials"] = {
-                w: trial_digest(reader.trials(experiment="redis", workloads=[w], objective="p99"))
-                for w in TRAIN + TEST
-            }
-            (root / "environment.json").write_text(json.dumps(env))
-
-    def test_target_grid_cannot_change_prompt(self):
-        def draw():
-            return plans(self.data, ["R1"], BASE, [11])
-
-        original = draw()
-        self.grid[0]["p99"] = 9999
-        self.assertEqual(draw(), original)
-        with self.assertRaisesRegex(ValueError, "results changed"):
-            load_tables(self.data, "matrix", ["R1"])
-        self.grid = [r for r in self.grid if r["workload"] != "R1"]
-        self.assertEqual(draw(), original)
-        with self.assertRaises(ValueError):
-            load_tables(self.data, "matrix", ["R1"])
-
-    def test_equal_budget_and_only_hide_nonwinner_scores(self):
-        for task in ("R1", *TEST):
-            items = {p["mode"]: p for p in plans(self.data, [task], MODES, [11])}
-            n = 3 if task == "R1" else 4
-            cross = items["cross"]
-            masked = items["cross_masked"]
-            for mode, count in zip(MODES, (0, 1, 2, 2, 2, 12, 2, 2), strict=True):
-                item = items[mode]
-                self.assertEqual(len(item["evidence"]), count * n)
-                self.assertEqual(item["mapping"], cross["mapping"])
-                self.assertNotRegex(item["prompt"], "private|secret|R[1-6]")
-                if count:
-                    self.assertEqual({e["source"] for e in item["evidence"]}, set(TRAIN) - {task})
-            self.assertEqual(
-                masked["evidence"], [dict(e, hidden=not e["winner"]) for e in cross["evidence"]]
-            )
-            self.assertNotEqual(cross["evidence"], items["top2"]["evidence"])
-            changes = [
-                (a, b)
-                for a, b in zip(
-                    cross["prompt"].splitlines(), masked["prompt"].splitlines(), strict=True
-                )
-                if a != b
-            ]
-            self.assertEqual(len(changes), n)
-            for a, b in changes:
-                self.assertEqual(b, a[0] + " ? ? ?")
-            for e in cross["evidence"]:
-                self.assertEqual(len(e["snapshots"]), 3)
-
-    def test_common_hides_only_shared_nonwinner_and_ignores_target(self):
-        def draw():
-            return {
-                p["mode"]: p for p in plans(self.data, ["R2"], ["common", "common_masked"], [23])
-            }
-
-        items = draw()
-        self.grid = [r for r in self.grid if r["workload"] != "R2"]
-        self.assertEqual(items, draw())
-        full, masked = items["common"], items["common_masked"]
-        self.assertEqual(len(full["evidence"]), 6)
-        champs = {e["config"] for e in full["evidence"] if e["winner"]}
-        other = {e["config"] for e in full["evidence"] if not e["winner"]}
-        self.assertEqual(len(other), 1)
-        self.assertFalse(other & champs)
-        self.assertEqual(
-            masked["evidence"],
-            [dict(e, hidden=not e["winner"]) for e in full["evidence"]],
-        )
-        self.assertEqual(masked["mapping"], full["mapping"])
-        changes = [
-            (a, b)
-            for a, b in zip(full["prompt"].splitlines(), masked["prompt"].splitlines(), strict=True)
-            if a != b
-        ]
-        self.assertEqual(len(changes), 3)
+    def test_mask_preserves_even_the_losing_results_of_past_winners(self):
+        arms = {i["mode"]: i for i in plans(self.sources, self.profiles, ["R7"], MODES, [11])}
+        self.assertEqual([len(arms[m]["evidence"]) for m in MODES], [48, 48, 4, 0])
+        full, masked = arms["full"], arms["masked"]
+        self.assertEqual(full["menu"], masked["menu"])
+        winners = {e["config"] for e in full["evidence"] if e["winner"]}
+        for a, b in zip(full["evidence"], masked["evidence"], strict=True):
+            self.assertEqual(dict(a, hidden=a["config"] not in winners), b)
+        changes = [(a, b) for a, b in zip(full["prefix"].splitlines(),
+                   masked["prefix"].splitlines(), strict=True) if a != b]
+        self.assertEqual(len(changes), len(TRAIN) * (len(GRID) - len(winners)))
         for a, b in changes:
             self.assertEqual(b, a[0] + " ? ? ?")
 
-    def test_dataset_freezes_target_without_exposing_it(self):
-        before = dataset_id(self.data)
-        path = self.data / "matrix" / "environment.json"
-        env = json.loads(path.read_text())
-        env["trials"]["R6"] = "other"
-        path.write_text(json.dumps(env))
-        self.assertNotEqual(before, dataset_id(self.data))
-        for key in ("seconds", "warm", "git", "boot", "sha256"):
-            path.write_text(json.dumps({**env, key: "changed"}))
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
-                dataset_id(self.data)
+    def test_manifest_and_changed_history(self):
+        self.samples["sources"][0] = replace(self.samples["sources"][0], before="new")
+        self.assertNotEqual(load(self.data)[-1], self.dataset)
+        self.samples["matrix"][0] = replace(self.samples["matrix"][0], before="new")
+        with self.assertRaisesRegex(ValueError, "changed matrix"):
+            load(self.data)
+        file = self.data / "profile" / "environment.json"
+        file.write_text(json.dumps({**json.loads(file.read_text()), "boot": "different"}))
+        with self.assertRaisesRegex(ValueError, "boot"):
+            load(self.data)
 
-    def test_one_round_and_offline_scoring(self):
-        args = ["decide", "infer", str(self.data), "--tasks", "R6", "--seeds", "11"]
-        client = Mock(model="m", reasoning_effort="high")
-        client.complete_text.return_value = {
-            "model": "v",
-            "raw": "A",
-            "finish": "stop",
-            "usage": {},
-        }
-        with (
-            patch.object(decision.ChatCompletions, "from_profile", return_value=client) as load,
-            patch("sys.stdout", new=StringIO()),
+    def test_frozen_round(self):
+        folder = self.data / "experiment"
+        freeze(folder, self.dataset, [self.item], 4, self.request)
+        self.assertEqual(freeze(folder, self.dataset, [self.item], 4, None), self.request)
+        for key, value in (("dataset", "new"), ("budget", 3), ("request", {}), ("items", [])):
+            args = dict(dataset=self.dataset, budget=4, request=self.request, items=[self.item])
+            with self.assertRaises(ValueError):
+                freeze(folder, **{**args, key: value})
+
+    def test_only_own_results_visible_and_illegal_choices_fail(self):
+        table = self.targets["R7"]
+        labels = {i: k for k, i in self.item["menu"].items()}
+        table[1].metrics["p99_ms"] = 98765
+        table[2].metrics["p99_ms"] = 99887
+        feedback = {labels[1]: table[1].metrics}
+        msg = next_prompt(self.item, feedback, 4)
+        self.assertIn("98765.00", msg)
+        self.assertNotIn("99887", msg)
+        self.assertNotIn(labels[REF], msg.split(": ")[-1])
+        self.assertNotIn(labels[1], msg.split(": ")[-1])
+        for response, problem in (
+            (reply(labels[REF]), "repeat"), (reply(labels[1]), "repeat"),
+            (reply("AA"), "invalid_choice"), (dict(reply("A"), model="other"), "unverified_model"),
+            (dict(reply("A"), finish="length"), "invalid_choice"),
         ):
-            with patch("sys.argv", args + ["--expected-model", "v"]):
-                decision.main()
-                decision.main()
-            self.assertEqual(client.complete_text.call_count, len(BASE))
-            with (
-                patch("sys.argv", args + ["--expected-model", "other"]),
-                self.assertRaises(ValueError),
-            ):
-                decision.main()
-            load.reset_mock()
-            with patch("sys.argv", ["decide", "score", *args[2:]]):
-                decision.main()
-            load.assert_not_called()
-        self.assertEqual(len((self.data / "study.csv").read_text().splitlines()), 1 + len(BASE) + 3)
+            self.assertEqual(decode(self.item, feedback, response, "version"), (None, problem))
 
-    def test_resume_checks_plan_and_keeps_failures_as_missing(self):
-        path = self.data / "run.jsonl"
-        plan = plans(self.data, ["R1"], ["none", "winner"], [11])
+    def test_resumption_and_bounded_retries(self):
+        file = self.data / "answers.jsonl"
+        labels = [k for k, i in self.item["menu"].items() if i != REF]
         client = Mock()
-        client.complete_text.side_effect = [ModelError("timeout"), KeyboardInterrupt]
-        request = {"expected_model": "m", "stream": True, "timeout": 3}
+        args = (file, self.item, self.targets["R7"], 3, self.request)
+        client.complete_text.side_effect = [reply(labels[0]), ModelError("timeout"), KeyboardInterrupt]
         with self.assertRaises(KeyboardInterrupt):
-            run_round(path, "dataset", plan, client=client, request=request)
-        with self.assertRaisesRegex(ValueError, "incomplete"):
-            run_round(path, "dataset", plan)
-        with self.assertRaisesRegex(ValueError, "changed"):
-            run_round(path, "other", plan)
-        with self.assertRaisesRegex(ValueError, "changed"):
-            run_round(path, "dataset", plan[::-1])
-        client.complete_text.side_effect = [
-            {"model": "m", "raw": "B", "finish": "stop", "usage": {}}
-        ]
-        run_round(path, "dataset", plan, client=client, request=request)
-        first, last = run_round(path, "dataset", plan)
-        self.assertEqual(first["error"], "timeout")
-        self.assertIsNone(first["config"])
-        self.assertEqual(last["config"], plan[1]["mapping"]["B"])
-        lines = path.read_text().splitlines()
-        lines[1] = lines[2]
-        path.write_text("\n".join(lines))
+            trajectory(*args, client)
+        with self.assertRaisesRegex(ValueError, "incomplete log"):
+            trajectory(*args)
+        client.complete_text.side_effect = [reply(labels[1]), reply(labels[1])]
+        result = trajectory(*args, client)
+        self.assertEqual(result, trajectory(*args))
+        self.assertEqual(result["attempts"], 4)
+        self.assertEqual(result["errors"], ["timeout", "repeat"])
+        self.assertEqual(len(result["choices"]), 2)
+        self.assertEqual(result["tokens"], 90)
+        self.targets["R7"][result["choices"][0]].metrics["p99_ms"] += 100
         with self.assertRaisesRegex(ValueError, "unexpected"):
-            run_round(path, "dataset", plan)
+            trajectory(*args)
 
-    def test_infeasible_and_missing_answers(self):
-        item = {"config": None, "seed": 11, "mode": "winner", "task": "R1", "error": "timeout"}
-        tables = load_tables(self.data, "matrix", ["R1"])
-        result = evaluate(tables, [item])[0]
-        for key in ("config", "feasible", "p99", "regret"):
-            self.assertIsNone(result[key])
-        t = tables["R1"]
-        t[0].metrics["batch_p05"] = 3499
-        t[1].metrics["ontime_pct"] = 98
-        self.assertEqual(best(t), 2)
-        for e in t.values():
-            e.metrics["batch_p05"] = 3499
-        result = evaluate(tables, [dict(item, config=REF, error=None)])[0]
-        self.assertFalse(result["feasible"])
-        for key in ("oracle", "opt_ms", "regret"):
-            self.assertIsNone(result[key])
+    def test_cli_and_offline_score(self):
+        client = Mock(model="m", reasoning_effort="low")
+        def choose(msg, **kwargs):
+            return reply(msg.split(": ")[-1][0])
+        client.complete_text.side_effect = choose
+        args = [str(self.data), "--tasks", "R7", "--seeds", "11"]
+        with patch.object(decision.ChatCompletions, "from_profile", return_value=client) as profile, \
+                patch("sys.stdout", new=StringIO()):
+            with patch("sys.argv", ["decide", "infer", *args, "--expected-model", "version"]):
+                decision.main()
+                decision.main()
+            self.assertEqual(client.complete_text.call_count, 16)
+            profile.reset_mock()
+            with patch("sys.argv", ["decide", "score", *args]):
+                decision.main()
+            profile.assert_not_called()
+        result = self.data / "study" / "within-5pct"
+        self.assertEqual(len((result / "paths.csv").read_text().splitlines()), 8)
+        self.assertEqual(len((result / "paired.csv").read_text().splitlines()), 4)
+        for order in baselines(self.sources, {"rate": 132000, "burst": 0}).values():
+            self.assertEqual(set(order), set(range(12)) - {REF})
 
 
 class ScoringTests(TestCase):
-    def test_decode_only_verified_finished_answer(self):
-        reply = {"model": "m-1", "raw": " A\n", "finish": "stop", "config": 10}
-        self.assertEqual(answer(reply, {"A": 0}, "m-1"), (0, None))
-        for change, reason in (
-            ({"model": "m"}, "unverified_model"),
-            ({"finish": "length"}, "invalid_choice"),
-            ({"raw": "AA"}, "invalid_choice"),
-        ):
-            self.assertEqual(answer({**reply, **change}, {"A": 0}, "m-1"), (None, reason))
+    def setUp(self):
+        self.table = {i: Evidence({"p99_ms": ms, "ontime_pct": 99, "batch_p05": 3500}, ())
+                      for i, ms in enumerate([100, 105, 1, 115, 120, 130])}
+        self.table[2].metrics["batch_p05"] = 3499
 
-    def test_pairing_excludes_missing_and_weights_tasks_equally(self):
-        def pair(task, seed, regret, config=2, feasible=True):
-            row = {"task": task, "seed": seed, "config": 3, "feasible": True, "regret": 10}
-            return [
-                dict(row, mode="common", config=config, feasible=feasible, regret=regret),
-                dict(row, mode="common_masked"),
-            ]
+    def test_hit_miss_and_censoring(self):
+        for choices, first, cost in (([2, 1], 2, 2), ([2, 3, 4], None, 4), ([2, 4], None, None)):
+            row = evaluate(self.table, choices, 3, 0.05)
+            self.assertEqual((row["first"], row["cost"], row["violations"]), (first, cost, 1))
+        self.assertIsNone(evaluate(self.table, [2], 3, 0.05)["hit2"])
+        self.assertEqual(evaluate(self.table, [1], 3, 0.05)["hit3"], 1)
+        for choices in ([3, 3], [REF], [0, 1, 2, 3]):
+            with self.assertRaises(ValueError):
+                evaluate(self.table, choices, 3, 0.05)
+        for x in self.table.values():
+            x.metrics["ontime_pct"] = 98
+        with self.assertRaisesRegex(ValueError, "no feasible"):
+            evaluate(self.table, [], 3, 0.05)
 
-        rows = pair("R1", 11, 0) + pair("R1", 23, 0) + pair("R2", 11, 30)
-        rows += pair("R2", 23, None, feasible=False) + pair("R2", 37, None, None, None)
-        [result] = paired_results(rows[::-1])
-        self.assertEqual(result["answered"], 4)
-        self.assertEqual(result["both_feasible"], 3)
-        self.assertEqual(result["tasks"], 2)
-        self.assertEqual((result["wins"], result["losses"]), (2, 1))
-        self.assertEqual(result["delta_pp"], 5)
-        [empty] = paired_results(rows[-2:])
-        self.assertEqual(empty["answered"], 0)
-        self.assertIsNone(empty["delta_pp"])
-        with self.assertRaises(ValueError):
-            list(paired_results(rows[:-1]))
+    def test_random_curve_and_reference(self):
+        result = random_search(self.table, 2, 0.05)
+        self.assertAlmostEqual(result["hit1"], .4)
+        self.assertAlmostEqual(result["hit2"], .7)
+        self.assertAlmostEqual(result["cost"], 1.9)
+        self.table[REF].metrics["p99_ms"] = 100
+        self.assertEqual(random_search(self.table, 2, 0.05)["cost"], 0)
+        self.assertEqual(evaluate(self.table, [], 2, 0.05)["first"], 0)
+
+    def test_match_seeds_then_average_tasks(self):
+        rows = []
+        for task, seed, a, b in (("x", 1, 1, 2), ("x", 2, 1, 2), ("y", 1, 5, 2), ("y", 2, None, 1)):
+            for mode, cost in (("full", a), ("masked", b)):
+                rows.append(dict(task=task, seed=seed, mode=mode, cost=cost, tested=4 if cost else 1, hit4=cost != 5))
+        result = compare(rows, "masked", 4)
+        self.assertEqual(result["paired"], 3)
+        self.assertEqual(result["cost_delta"], 1)
+        with self.assertRaisesRegex(ValueError, "unmatched"):
+            compare(rows[:-1], "masked", 4)

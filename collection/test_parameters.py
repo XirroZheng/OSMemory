@@ -1,5 +1,6 @@
 """Discovery and target identity without requiring optional provider installations."""
 from contextlib import ExitStack
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -20,8 +21,11 @@ class DiscoveryTests(TestCase):
     def test_new_files_and_disappearance_are_live(self):
         sample = prepare(sources=["sysctl"])
         self.assertEqual([r["parameter_id"] for r in sample()["records"]], ["linux.future"])
+        previous = self.root.stat().st_mtime_ns
         (self.root / "another").write_text("0\n")
         self.path.unlink()
+        # The directory cache keys on mtime. Both edits can happen in one filesystem tick.
+        os.utime(self.root, ns=(previous, previous + 2_000_000_000))
         row, = sample()["records"]
         self.assertEqual((row["parameter_id"], row["value"]), ("linux.another", "0"))
         self.assertEqual(set(row), {"observed_at","monotonic_ns","target","parameter_id","status","source","value"})
