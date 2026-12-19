@@ -1,5 +1,6 @@
 """Checks for transfer, sequential feedback and censored time to target."""
 
+import csv
 import json
 from dataclasses import replace
 from io import StringIO
@@ -16,7 +17,7 @@ from . import decision
 from .dataset import load
 from .decision import freeze, plans, trajectory
 from .measure import FIELDS, GRID, METRICS, REF, TEST, TRAIN, check_settings, jobs, trial_digest, trial_result
-from .scoring import baselines, compare, evaluate, random_search
+from .scoring import baselines, compare, evaluate, random_search, report
 from .search import MODES, decode, next_prompt, plan
 
 
@@ -134,6 +135,31 @@ class BlindTest(TestCase):
         with self.assertRaisesRegex(ValueError, "boot"):
             load(self.data)
 
+    def test_wrong_source_features_rejected(self):
+        samples = self.samples["sources"]
+        for record in samples:
+            if record.trial.workload == "R1":
+                record.trial.features["rate"] = 180000
+        with self.assertRaisesRegex(ValueError, "source rates"):
+            load(self.data)
+
+    def test_finished_choice_cannot_leak_into_another_trajectory(self):
+        table = self.targets["R7"]
+        menu = self.item["menu"]
+        first = next(k for k, i in menu.items() if i != REF)
+        table[menu[first]].metrics["p99_ms"] = 12345.67
+        path = self.data / "failed.jsonl"
+        client = Mock()
+        client.complete_text.side_effect = [reply(first), ModelError("timeout"), ModelError("timeout")]
+        result = trajectory(path, self.item, table, 4, self.request, client)
+        self.assertEqual(result["choices"], [menu[first]])
+        self.assertEqual(result["errors"], ["timeout", "timeout"])
+        self.assertEqual(client.complete_text.call_count, 3)
+        self.assertIn("12345.67", client.complete_text.call_args.args[0])
+        self.assertNotIn("12345.67", next_prompt(self.item, {}, 4))
+        self.assertEqual(result, trajectory(path, self.item, table, 4, self.request, client))
+        self.assertEqual(client.complete_text.call_count, 3)
+
     def test_frozen_round(self):
         folder = self.data / "experiment"
         freeze(folder, self.dataset, [self.item], 4, self.request)
@@ -198,6 +224,15 @@ class BlindTest(TestCase):
             with patch("sys.argv", ["decide", "score", *args]):
                 decision.main()
             profile.assert_not_called()
+        with (self.data / "study" / "grid.csv").open() as f:
+            grid = list(csv.DictReader(f))
+        self.assertEqual(len(grid), 48 + 1 + 12)
+        self.assertEqual({r["task"] for r in grid}, set(TRAIN) | {"R7"})
+        self.assertNotIn("private-", str(grid))
+        with (self.data / "study" / "steps.csv").open() as f:
+            steps = list(csv.DictReader(f))
+        self.assertEqual(len(steps), (len(MODES) + 2) * 5)
+        self.assertTrue(all(int(r["config"]) == REF for r in steps if r["step"] == "0"))
         result = self.data / "study" / "within-5pct"
         self.assertEqual(len((result / "paths.csv").read_text().splitlines()), 8)
         self.assertEqual(len((result / "paired.csv").read_text().splitlines()), 4)
@@ -233,6 +268,26 @@ class ScoringTests(TestCase):
         self.table[REF].metrics["p99_ms"] = 100
         self.assertEqual(random_search(self.table, 2, 0.05)["cost"], 0)
         self.assertEqual(evaluate(self.table, [], 2, 0.05)["first"], 0)
+
+    def test_early_failures_contribute_to_observed_rounds_and_bounds(self):
+        rows = [dict(task="t", seed=1, mode="none", choices=[2]),
+                dict(task="t", seed=2, mode="none", choices=[0, 1, 2])]
+        with TemporaryDirectory() as tmp:
+            summary = report(Path(tmp), {"t": self.table}, rows, 3, 0.05)[0]
+        self.assertEqual(summary["hit1"], 0.5)
+        self.assertEqual(summary["hit1_n"], 2)
+        self.assertEqual(summary["hit2_n"], 1)
+        self.assertEqual((summary["hit2_low"], summary["hit2_high"]), (0.5, 1.0))
+        self.assertEqual((summary["cost_low"], summary["cost_high"]), (1.5, 2.5))
+
+    def test_unknown_pair_is_bounded_not_imputed(self):
+        rows = [
+            dict(task="T", seed=1, mode="full", tested=2, cost=None, hit4=None),
+            dict(task="T", seed=1, mode="masked", tested=4, cost=3, hit4=1),
+        ]
+        result = compare(rows, "masked", 4)
+        self.assertIsNone(result["cost_delta"])
+        self.assertEqual((result["delta_low"], result["delta_high"]), (0, 2))
 
     def test_match_seeds_then_average_tasks(self):
         rows = []

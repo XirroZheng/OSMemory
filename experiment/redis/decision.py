@@ -10,7 +10,7 @@ from client.chat import ChatCompletions
 
 from .dataset import digest, features, load
 from .measure import GRID, TEST
-from .scoring import baselines, report, threshold
+from .scoring import baselines, export_evidence, report, threshold
 from .search import MODES, ask, decode, next_prompt, plan
 
 RETRYABLE = {"timeout", "network_error", "incomplete_stream"}
@@ -148,6 +148,7 @@ def main():
         for mode, order in baselines(sources, features(profiles[task])).items():
             paths.append(dict(task=task, mode=mode, seed=None, choices=order[:args.budget],
                               error=None, attempts=0, errors=[], tokens=None, usage_n=0))
+    export_evidence(folder, sources, profiles, tables, paths)
     for tolerance in (0.05, 0.10):
         root = folder / f"within-{round(tolerance * 100)}pct"
         root.mkdir(exist_ok=True)

@@ -4,7 +4,8 @@ import csv
 from math import comb
 from statistics import mean
 
-from .measure import REF
+from .dataset import features
+from .measure import GRID, METRICS, REF
 
 
 def rank(metrics):
@@ -16,8 +17,8 @@ def rank(metrics):
 def baselines(sources, profile):
     """Two deterministic orders, using only the four source grids and target features."""
     def distance(w):
-        features = next(iter(sources[w].values())).samples[0].trial.features
-        return features["burst"] != profile["burst"], abs(features["rate"] - profile["rate"]), features["rate"]
+        f = features(sources[w])
+        return f["burst"] != profile["burst"], abs(f["rate"] - profile["rate"]), f["rate"]
 
     orders = {
         w: sorted(table, key=lambda i: (rank(table[i].metrics), i)) for w, table in sources.items()
@@ -87,6 +88,13 @@ def balanced(pairs):
     return mean(mean(values) for values in by_task.values()) if by_task else None
 
 
+def cost_range(row, budget):
+    """On interruption after k misses the earliest possible hit is k+1."""
+    if row["cost"] is not None:
+        return row["cost"], row["cost"]
+    return row["tested"] + 1, budget + 1
+
+
 def compare(rows, control, budget):
     def index(mode):
         return {(r["task"], r["seed"]): r for r in rows if r["mode"] == mode}
@@ -109,7 +117,14 @@ def compare(rows, control, budget):
         for k, a in left.items()
         if a["tested"] == right[k]["tested"] == budget
     ]
+    bounds = []
+    for key, row in left.items():
+        low, high = cost_range(row, budget)
+        other_low, other_high = cost_range(right[key], budget)
+        bounds.append((key[0], low - other_high, high - other_low))
     return dict(
+        delta_low=balanced((w, lo) for w, lo, _ in bounds),
+        delta_high=balanced((w, hi) for w, _, hi in bounds),
         complete_pairs=len(complete), complete_delta=balanced(complete),
         control=control, planned=len(left), paired=len(deltas), tasks=len({w for w, _ in deltas}),
         cost_delta=balanced(deltas), hit_delta=balanced(hits),
@@ -123,6 +138,42 @@ def write_csv(path, rows):
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+
+
+def export_evidence(folder, sources, profiles, tables, paths):
+    """Export the numeric grid and actual trials, without host, snapshot or request metadata."""
+    winners = {min(table, key=lambda i: (rank(table[i].metrics), i)) for table in sources.values()}
+    grid = []
+    for role, group in (("source", sources), ("profile", profiles), ("target", tables)):
+        for task, table in group.items():
+            if role == "profile" and task not in tables:
+                continue
+            for i, row in sorted(table.items()):
+                grid.append(dict(
+                    role=role, task=task, **features(table), config=i,
+                    period_ms=GRID[i][0], weight=GRID[i][1], ever_won=int(i in winners),
+                    feasible=int(rank(row.metrics)[0] == 0),
+                    **{key: row.metrics[key] for key in METRICS},
+                    **{f"p99_b{s.trial.block}": s.trial.metrics["p99_ms"]
+                       for s in row.samples if s.trial.block},
+                ))
+    write_csv(folder / "grid.csv", grid)
+    steps = []
+    for path in paths:
+        table = tables[path["task"]]
+        best = None
+        for k, i in enumerate([REF, *path["choices"]]):
+            metrics = table[i].metrics
+            deficit, ms = rank(metrics)
+            if not deficit:
+                best = min(best, ms) if best is not None else ms
+            steps.append(dict(
+                task=path["task"], seed=path["seed"], mode=path["mode"], step=k,
+                config=i, period_ms=GRID[i][0], weight=GRID[i][1], ever_won=int(i in winners),
+                p99_ms=ms, ontime_pct=metrics["ontime_pct"], batch_p05=metrics["batch_p05"],
+                feasible=int(not deficit), best_feasible_ms=best,
+            ))
+    write_csv(folder / "steps.csv", steps)
 
 
 def report(root, tables, paths, budget, tolerance):
@@ -146,6 +197,8 @@ def report(root, tables, paths, budget, tolerance):
             "tasks": len({r["task"] for r in known}),
             "complete": sum(r["tested"] == budget for r in subset) if mode != "random" else None,
             "cost": balanced((r["task"], r["cost"]) for r in known),
+            "cost_low": balanced((r["task"], cost_range(r, budget)[0]) for r in subset),
+            "cost_high": balanced((r["task"], cost_range(r, budget)[1]) for r in subset),
         }
         for k in range(1, budget + 1):
             key = f"hit{k}"
