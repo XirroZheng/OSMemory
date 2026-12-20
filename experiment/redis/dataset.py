@@ -13,13 +13,13 @@ def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def read_stage(folder, workloads, *, profile=False):
+def read_stage(folder, workloads, stage):
     samples = MemoryReader(folder / "memory").trials(
         experiment="redis", workloads=workloads, objective=OBJECTIVE
     )
-    tables = aggregate(samples, config_key=config_id, blocks=[0] if profile else BLOCKS)
+    tables = aggregate(samples, config_key=config_id, blocks=BLOCKS[stage])
     manifest = {}
-    expected = {REF} if profile else set(range(len(GRID)))
+    expected = {REF} if stage == "profile" else set(range(len(GRID)))
     for w in workloads:
         table = tables.get(w, {})
         if set(table) != expected:
@@ -35,19 +35,20 @@ def features(table):
 
 
 def load(data):
-    env = {s: json.loads((data / s / "environment.json").read_text()) for s in ("profile", "matrix")}
-    profile, matrix = env["profile"], env["matrix"]
+    env = {s: json.loads((data / s / "environment.json").read_text())
+           for s in ("profile", "matrix", "validation")}
+    profile = env["profile"]
     for key in ("cap", "seconds", "warm", "boot", "kernel", "python", "git", "status", "sha256"):
-        if profile[key] != matrix[key]:
-            raise ValueError(f"profile and matrix disagree on {key}")
-    if profile["seed"] == matrix["seed"]:
-        raise ValueError("use independent profile and matrix seeds")
+        if any(manifest[key] != profile[key] for manifest in env.values()):
+            raise ValueError(f"target stages disagree on {key}")
+    if len({manifest["seed"] for manifest in env.values()}) != len(env):
+        raise ValueError("use independent target seeds")
     tables = {}
     for stage, manifest in env.items():
-        tables[stage], actual = read_stage(data / stage, TEST, profile=stage == "profile")
+        tables[stage], actual = read_stage(data / stage, TEST, stage)
         if stage != manifest["stage"] or actual != manifest["trials"]:
             raise ValueError(f"changed {stage} data")
-    sources, history = read_stage(data / "sources", TRAIN)
+    sources, history = read_stage(data / "sources", TRAIN, "sources")
     specs = {w: {"rate": rate, "burst": burst}
              for _, w, rate, burst, _ in jobs("sources", profile["cap"], 0)}
     if any(features(sources[w]) != specs[w] for w in TRAIN):
@@ -58,4 +59,4 @@ def load(data):
             raise ValueError(f"mismatched workload {w}")
         if any(features(table) == expected for table in sources.values()):
             raise ValueError("target present in source archive")
-    return sources, tables["profile"], tables["matrix"], digest([history, env])
+    return sources, tables["profile"], tables["matrix"], tables["validation"], digest([history, env])

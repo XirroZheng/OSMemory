@@ -5,7 +5,7 @@ from math import comb
 from statistics import mean
 
 from .dataset import features
-from .measure import GRID, METRICS, REF
+from .measure import BLOCKS, GRID, METRICS, REF
 
 
 def rank(metrics):
@@ -145,22 +145,24 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def export_evidence(folder, sources, profiles, tables, items, paths):
+def export_evidence(folder, sources, profiles, tables, heldout, items, paths):
     """Export the numeric grid and actual trials, without host, snapshot or request metadata."""
     winners = {min(table, key=lambda i: (rank(table[i].metrics), i)) for table in sources.values()}
     grid = []
-    for role, group in (("source", sources), ("profile", profiles), ("target", tables)):
+    for role, group in (
+        ("source", sources), ("profile", profiles), ("target", tables), ("validation", heldout)
+    ):
         for task, table in group.items():
             if role == "profile" and task not in tables:
                 continue
             for i, row in sorted(table.items()):
+                block_ms = {s.trial.block: s.trial.metrics["p99_ms"] for s in row.samples}
                 grid.append(dict(
                     role=role, task=task, **features(table), config=i,
                     period_ms=GRID[i][0], weight=GRID[i][1], ever_won=int(i in winners),
                     feasible=int(rank(row.metrics)[0] == 0),
                     **{key: row.metrics[key] for key in METRICS},
-                    **{f"p99_b{s.trial.block}": s.trial.metrics["p99_ms"]
-                       for s in row.samples if s.trial.block},
+                    **{f"p99_b{b}": block_ms.get(b) for b in BLOCKS["matrix"]},
                 ))
     write_csv(folder / "grid.csv", grid)
     history = [

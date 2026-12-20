@@ -128,11 +128,13 @@ def main():
             parser.error("duplicate conditions")
     if not 0 < args.budget < len(GRID) or min(args.timeout, args.workers) <= 0:
         parser.error("invalid budget, timeout or worker count")
-    sources, profiles, targets, dataset = load(args.data)
+    sources, profiles, targets, validation, dataset = load(args.data)
     items = list(plans(sources, profiles, args.tasks, args.modes, args.seeds))
     tables = {w: targets[w] for w in args.tasks}
-    for table in tables.values():
-        threshold(table, 0.05)
+    heldout = {w: validation[w] for w in args.tasks}
+    for w in args.tasks:
+        threshold(tables[w], 0.05)
+        threshold(heldout[w], 0.05)
     folder = args.data / args.round
     if args.action == "inspect":
         print(dataset, len(items), "paths,", len(items) * args.budget, "decision slots")
@@ -158,13 +160,15 @@ def main():
             paths.append(dict(task=task, mode=mode, seed=None, choices=order[:args.budget],
                               error=None, attempts=0, errors=[], tokens=None, usage_n=0,
                               initial_tokens=None, first_try_steps=None, through_step=None))
-    export_evidence(folder, sources, profiles, tables, items, paths)
-    for tolerance in (0.05, 0.10):
-        root = folder / f"within-{round(tolerance * 100)}pct"
-        root.mkdir(exist_ok=True)
-        print(tolerance)
-        for row in report(root, tables, paths, args.budget, tolerance):
-            print(row)
+    export_evidence(folder, sources, profiles, tables, heldout, items, paths)
+    # Replay the same decisions against a second grid. Its measurements never feed back.
+    for stage, grid in (("matrix", tables), ("validation", heldout)):
+        for tolerance in (0.05, 0.10):
+            root = folder / stage / f"within-{round(tolerance * 100)}pct"
+            root.mkdir(parents=True, exist_ok=True)
+            print(stage, tolerance)
+            for row in report(root, grid, paths, args.budget, tolerance):
+                print(row)
 
 
 if __name__ == "__main__":

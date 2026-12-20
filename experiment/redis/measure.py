@@ -25,8 +25,8 @@ from memory.trials import ArchivedTrial, Trial, record_trial
 GRID = list(itertools.product([10, 50, 100], [50, 100, 200, 400]))
 REF = 5
 TRAIN = ("R1", "R2", "R3", "R4")
-TEST = ("R11", "R12", "R13", "R14")
-BLOCKS = (1, 2, 3)
+TEST = ("R15", "R16")
+BLOCKS = {"sources": (1, 2, 3), "profile": (0,), "matrix": (1, 2, 3, 4, 5), "validation": (1, 2, 3, 4, 5)}
 FIELDS = ["linux.cgroup.cpu." + x for x in ("max", "weight", "stat", "pressure")]
 
 
@@ -132,13 +132,15 @@ def jobs(mode, cap, seed):
             yield 0, "C", rate, 0, REF
         return
     # Sources and targets are collected separately. A test workload never joins the archive of sources.
-    names, rates = (TRAIN, (50, 80)) if mode == "sources" else (TEST, (60, 70))
-    workloads = [(w, cap * rates[i // 2] // 100, i % 2) for i, w in enumerate(names)]
+    if mode == "sources":
+        workloads = [(w, cap * (50, 80)[i // 2] // 100, i % 2) for i, w in enumerate(TRAIN)]
+    else:
+        workloads = [(w, cap * permille // 1000, 1) for w, permille in zip(TEST, (625, 725), strict=True)]
     if mode == "profile":
         for workload in workloads:
             yield 0, *workload, REF
         return
-    for b in BLOCKS:
+    for b in BLOCKS[mode]:
         block = [(*w, i) for w in workloads for i in range(len(GRID))]
         random.Random(seed + b).shuffle(block)
         for item in block:
@@ -327,7 +329,7 @@ def run(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("ladder", "sources", "profile", "matrix"))
+    p.add_argument("mode", choices=("ladder", *BLOCKS))
     p.add_argument("output", type=Path)
     p.add_argument("--load", type=Path, required=True)
     p.add_argument("--redis", type=Path, required=True)
