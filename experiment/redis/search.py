@@ -1,18 +1,19 @@
 """One independent adaptive search for each (target, menu seed, history condition)."""
 
 import random
+import re
 import time
 from datetime import UTC, datetime
 
 from client.chat import ModelError
 from interface.tuning import render_history
-from retrieval.tuning import select
+from retrieval.tuning import select, select_shift
 
 from .dataset import features
 from .measure import GRID, REF
 from .scoring import rank
 
-MODES = ("full", "masked", "winner", "none")
+MODES = ("shift", "winner", "top2", "full")
 
 
 def values(m):
@@ -22,6 +23,20 @@ def values(m):
 def describe(table):
     f = features(table)
     return str(f["rate"]) + (" burst" if f["burst"] else " steady")
+
+
+def traffic_pairs(sources, target_burst):
+    """At each source rate compare the opposite pattern with the target pattern."""
+    by_rate = {}
+    for name, table in sources.items():
+        f = features(table)
+        pair = by_rate.setdefault(f["rate"], {})
+        if f["burst"] in pair:
+            raise ValueError("duplicate source pattern")
+        pair[f["burst"]] = name
+    if any(set(pair) != {0, 1} for pair in by_rate.values()):
+        raise ValueError("each source rate needs steady and burst")
+    return [(pair[1 - target_burst], pair[target_burst]) for pair in by_rate.values()]
 
 
 def plan(task, seed, mode, sources, profile):
@@ -34,16 +49,16 @@ def plan(task, seed, mode, sources, profile):
     labels = {i: chr(65 + j) for j, i in enumerate(order)}
     keys = sorted(sources)
     rng.shuffle(keys)
-    selected = {}
-    if mode != "none":
-        selected = select(
-            sources, target=task, sources=keys, rank=rank, limit=1 if mode == "winner" else len(GRID)
+    limit = {"winner": 1, "top2": 2}.get(mode, len(GRID))
+    selected = select(sources, target=task, sources=keys, rank=rank, limit=limit)
+    if mode == "shift":
+        selected = select_shift(
+            selected, pairs=traffic_pairs(sources, features(profile)["burst"]),
+            feasible=lambda m: rank(m)[0] == 0,
         )
-    winners = {source.winner for source in selected.values()}
     text, trace = render_history(
         selected, labels=labels, describe=lambda w: describe(sources[w]) + " GET/s",
-        values=values, hidden_keys=set(labels) - winners if mode == "masked" else (),
-        mask="? ? ?",
+        values=values,
     )
     menu = " ".join(f"{label}={GRID[i][0]}/{GRID[i][1]}" for i, label in labels.items())
     ref = profile[REF].metrics
@@ -55,7 +70,7 @@ def plan(task, seed, mode, sources, profile):
         "Find a near-minimum p99 in as few trials as possible. Require ontime >=99% "
         "(100ms deadline) and batch >=3500 (5th percentile work units per 100ms).",
         "Menu letter=period_ms/weight: " + menu,
-        "Columns: letter p99_ms ontime_pct batch. * marks the source winner. ? means hidden.",
+        "Columns: letter p99_ms ontime_pct batch. * marks the source winner.",
         "Source histories (medians of three measurements):", text,
         f"Target {describe(profile)} GET/s. Initial measurement: {labels[REF]} {values(ref)} "
         f"(throttled periods {ref['throttled_pct']:.1f}%, CPU pressure {ref['pressure_pct']:.1f}%).",
@@ -71,8 +86,8 @@ def next_prompt(item, feedback, budget):
     remaining = [key for key, i in menu.items() if i != REF and key not in feedback]
     lines = [item["prefix"], "New target trials in order:"]
     lines.extend(f"{label} {values(m)}" for label, m in feedback.items())
-    lines.append(f"Trial {len(feedback)+1} of {budget}. Return only one unused letter from: "
-                 + " ".join(remaining))
+    lines.append(f"Trial {len(feedback) + 1} of {budget}. Allowed letters: " + " ".join(remaining))
+    lines.append("Respond in one line: FINAL=X where X is one allowed letter. No explanation.")
     return "\n".join(lines)
 
 
@@ -82,6 +97,10 @@ def decode(item, feedback, reply, expected):
     if reply["model"] != expected:
         return None, "unverified_model"
     label = reply["raw"].strip()
+    if label.count("FINAL=") == 1:
+        match = re.fullmatch(r"FINAL=([A-Z])", label.splitlines()[-1].strip())
+        if match:
+            label = match.group(1)
     if reply["finish"] != "stop" or label not in item["menu"]:
         return None, "invalid_choice"
     if label in feedback or item["menu"][label] == REF:

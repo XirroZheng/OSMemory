@@ -95,23 +95,25 @@ def cost_range(row, budget):
     return row["tested"] + 1, budget + 1
 
 
-def compare(rows, control, budget):
+def compare(rows, method, control, budget):
     def index(mode):
         return {(r["task"], r["seed"]): r for r in rows if r["mode"] == mode}
 
-    left, right = index("full"), index(control)
+    left, right = index(method), index(control)
     if left.keys() != right.keys():
         raise ValueError("unmatched experimental plan")
-    deltas = [
-        (k[0], a["cost"] - right[k]["cost"])
-        for k, a in left.items()
-        if a["cost"] is not None and right[k]["cost"] is not None
-    ]
-    hits = [
-        (k[0], a[f"hit{budget}"] - right[k][f"hit{budget}"])
-        for k, a in left.items()
-        if a["cost"] is not None and right[k]["cost"] is not None
-    ]
+
+    def differences(field):
+        return [
+            (k[0], a[field] - right[k][field])
+            for k, a in left.items()
+            if a.get(field) is not None and right[k].get(field) is not None
+        ]
+
+    deltas = differences("cost")
+    hits = differences(f"hit{budget}")
+    first_try = differences("first_try_cost")
+    tokens = differences("stop_tokens")
     complete = [
         (k[0], a["cost"] - right[k]["cost"])
         for k, a in left.items()
@@ -126,7 +128,10 @@ def compare(rows, control, budget):
         delta_low=balanced((w, lo) for w, lo, _ in bounds),
         delta_high=balanced((w, hi) for w, _, hi in bounds),
         complete_pairs=len(complete), complete_delta=balanced(complete),
-        control=control, planned=len(left), paired=len(deltas), tasks=len({w for w, _ in deltas}),
+        method=method, control=control, planned=len(left), paired=len(deltas),
+        tasks=len({w for w, _ in deltas}),
+        first_try_pairs=len(first_try), first_try_delta=balanced(first_try),
+        token_pairs=len(tokens), stop_token_delta=balanced(tokens),
         cost_delta=balanced(deltas), hit_delta=balanced(hits),
         wins=sum(x < 0 for _, x in deltas), ties=sum(x == 0 for _, x in deltas),
         losses=sum(x > 0 for _, x in deltas),
@@ -140,7 +145,7 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def export_evidence(folder, sources, profiles, tables, paths):
+def export_evidence(folder, sources, profiles, tables, items, paths):
     """Export the numeric grid and actual trials, without host, snapshot or request metadata."""
     winners = {min(table, key=lambda i: (rank(table[i].metrics), i)) for table in sources.values()}
     grid = []
@@ -158,6 +163,12 @@ def export_evidence(folder, sources, profiles, tables, paths):
                        for s in row.samples if s.trial.block},
                 ))
     write_csv(folder / "grid.csv", grid)
+    history = [
+        dict(task=item["task"], seed=item["seed"], mode=item["mode"],
+             source=row["source"], config=row["config"], winner=int(row["winner"]))
+        for item in items for row in item["evidence"]
+    ]
+    write_csv(folder / "history.csv", history)
     steps = []
     for path in paths:
         table = tables[path["task"]]
@@ -176,12 +187,26 @@ def export_evidence(folder, sources, profiles, tables, paths):
     write_csv(folder / "steps.csv", steps)
 
 
+def search_usage(path, result, budget):
+    """Stop counting at first success or exhaustion. Incomplete usage stays missing."""
+    first_try = path.get("first_try_steps")
+    if first_try is None:
+        return {"first_try_cost": None, "stop_tokens": None}
+    cost, hit = result["cost"], result["first"]
+    first_cost = cost if first_try == budget or (hit is not None and hit <= first_try) else None
+    stop = None
+    if cost is not None:
+        end = min(cost, budget)
+        stop = path["through_step"][end - 1] if end else 0
+    return {"first_try_cost": first_cost, "stop_tokens": stop}
+
+
 def report(root, tables, paths, budget, tolerance):
     rows = []
     for path in paths:
         table = tables[path["task"]]
         result = evaluate(table, path["choices"], budget, tolerance)
-        rows.append({**path, **result})
+        rows.append({**path, **result, **search_usage(path, result, budget)})
     # Keep the expectation separate from the outcomes of actual paths.
     for task, table in tables.items():
         rows.append({**dict.fromkeys(rows[0]), "task": task, "mode": "random",
@@ -200,6 +225,9 @@ def report(root, tables, paths, budget, tolerance):
             "cost_low": balanced((r["task"], cost_range(r, budget)[0]) for r in subset),
             "cost_high": balanced((r["task"], cost_range(r, budget)[1]) for r in subset),
         }
+        for field in ("initial_tokens", "stop_tokens", "first_try_cost"):
+            stats[field] = balanced((r["task"], r.get(field)) for r in subset)
+            stats[field + "_n"] = sum(r.get(field) is not None for r in subset)
         for k in range(1, budget + 1):
             key = f"hit{k}"
             values = [(r["task"], r[key]) for r in subset]
@@ -211,8 +239,11 @@ def report(root, tables, paths, budget, tolerance):
                 )
         summary.append(stats)
     write_csv(root / "summary.csv", summary)
-    if "full" in modes:
-        paired = [compare(rows, m, budget) for m in ("masked", "winner", "none") if m in modes]
-        if paired:
-            write_csv(root / "paired.csv", paired)
+    contrasts = [
+        ("shift", "winner"), ("shift", "top2"), ("shift", "full"),
+        ("top2", "winner"), ("top2", "full"),
+    ]
+    paired = [compare(rows, a, b, budget) for a, b in contrasts if a in modes and b in modes]
+    if paired:
+        write_csv(root / "paired.csv", paired)
     return summary

@@ -73,3 +73,31 @@ def select(tables, *, target, sources, rank, limit) -> dict[str, SourceSelection
         order = sorted(table, key=lambda k: (rank(table[k].metrics), k))
         selected[w] = SourceSelection(order[0], {k: table[k] for k in order[:limit]})
     return selected
+
+
+def select_shift(ranked, *, pairs, feasible) -> dict[str, SourceSelection]:
+    """Keep local winners plus one never-winner whose rank improves across paired sources.
+
+    Each pair is (other condition, target-like condition). Supply the complete
+    per-source rankings from select. The caller defines pairing and feasibility.
+    """
+    pairs = tuple(pairs)
+    members = [w for other, similar in pairs for w in (other, similar)]
+    if not pairs or len(members) != len(ranked) or set(members) != set(ranked):
+        raise ValueError("pair every source exactly once")
+    positions = {w: {k: i for i, k in enumerate(s.rows)} for w, s in ranked.items()}
+    candidates = set.intersection(*(set(s.rows) for s in ranked.values()))
+    candidates.difference_update(s.winner for s in ranked.values())
+    eligible = [k for k in candidates if all(feasible(s.rows[k].metrics) for s in ranked.values())]
+    if not eligible:
+        raise ValueError("no feasible shared nonwinner")
+
+    def priority(key):
+        gain = sum(positions[a][key] - positions[b][key] for a, b in pairs)
+        return -gain, key
+
+    extra = min(eligible, key=priority)
+    return {
+        w: SourceSelection(s.winner, {s.winner: s.rows[s.winner], extra: s.rows[extra]})
+        for w, s in ranked.items()
+    }

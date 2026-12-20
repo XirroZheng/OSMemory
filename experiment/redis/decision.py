@@ -13,7 +13,7 @@ from .measure import GRID, TEST
 from .scoring import baselines, export_evidence, report, threshold
 from .search import MODES, ask, decode, next_prompt, plan
 
-RETRYABLE = {"timeout", "network_error", "incomplete_stream"}
+RETRYABLE = {"timeout", "network_error", "incomplete_stream", "invalid_choice", "repeat"}
 
 
 def plans(sources, profiles, tasks, modes, seeds):
@@ -47,6 +47,9 @@ def trajectory(path, item, table, budget, request, client=None):
     feedback, choices, errors, tokens = {}, [], [], []
     replies = path.read_text().splitlines() if path.exists() else []
     count = 0
+    first_try_steps = 0
+    through_step = []
+    initial_tokens = None
     failure = None
     for step in range(1, budget + 1):
         prompt = next_prompt(item, feedback, budget)
@@ -68,12 +71,17 @@ def trajectory(path, item, table, budget, request, client=None):
             usage = reply.get("usage", {}).get("prompt_tokens")
             if type(usage) is int and usage > 0:
                 tokens.append(usage)
+                if count == 1:
+                    initial_tokens = usage
             if failure:
                 errors.append(failure)
             if failure not in RETRYABLE:
                 break
         if failure:
             break
+        if not errors:
+            first_try_steps += 1
+        through_step.append(sum(tokens) if len(tokens) == count else None)
         config = item["menu"][label]
         choices.append(config)
         feedback[label] = table[config].metrics
@@ -81,7 +89,8 @@ def trajectory(path, item, table, budget, request, client=None):
         raise ValueError(f"surplus replies in {path}")
     return dict(task=item["task"], mode=item["mode"], seed=item["seed"], choices=choices,
                 error=failure, attempts=count, errors=errors, tokens=sum(tokens) if tokens else None,
-                usage_n=len(tokens))
+                usage_n=len(tokens), initial_tokens=initial_tokens,
+                first_try_steps=first_try_steps, through_step=through_step)
 
 
 def run(folder, items, tables, budget, request, *, client=None, workers=1):
@@ -139,7 +148,7 @@ def main():
             client.reasoning_effort = args.effort
         request = dict(model=client.model, expected_model=args.expected_model, stream=args.stream,
                        reasoning_effort=client.reasoning_effort, timeout=args.timeout,
-                       workers=args.workers, max_transport_retries=1)
+                       workers=args.workers, max_retries=1, retryable=sorted(RETRYABLE))
     request = freeze(folder, dataset, items, args.budget, request)
     paths = run(folder, items, tables, args.budget, request, client=client, workers=args.workers)
     if client is not None:
@@ -147,8 +156,9 @@ def main():
     for task in args.tasks:
         for mode, order in baselines(sources, features(profiles[task])).items():
             paths.append(dict(task=task, mode=mode, seed=None, choices=order[:args.budget],
-                              error=None, attempts=0, errors=[], tokens=None, usage_n=0))
-    export_evidence(folder, sources, profiles, tables, paths)
+                              error=None, attempts=0, errors=[], tokens=None, usage_n=0,
+                              initial_tokens=None, first_try_steps=None, through_step=None))
+    export_evidence(folder, sources, profiles, tables, items, paths)
     for tolerance in (0.05, 0.10):
         root = folder / f"within-{round(tolerance * 100)}pct"
         root.mkdir(exist_ok=True)
