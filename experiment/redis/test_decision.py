@@ -18,7 +18,7 @@ from .dataset import load
 from .decision import freeze, plans, trajectory
 from .measure import BLOCKS, FIELDS, GRID, METRICS, REF, TEST, TRAIN, check_settings, jobs, trial_digest, trial_result
 from .scoring import baselines, compare, evaluate, random_search, report, search_usage
-from .search import MODES, decode, next_prompt, plan
+from .search import DEFAULT_MODES, MODES, decode, next_prompt, plan
 
 
 def row(task, i, b):
@@ -92,6 +92,9 @@ class BlindTest(TestCase):
             for w in names:
                 records = ([sample(w, REF, 0)] if stage == "profile" else
                            [sample(w, i, b) for b in BLOCKS[stage] for i in range(len(GRID))])
+                if stage == "validation":
+                    for record in records:
+                        record.trial.metrics["p99_ms"] += 10
                 self.samples[stage].extend(records)
                 manifest["trials"][w] = trial_digest(records)
             (folder / "environment.json").write_text(json.dumps(manifest))
@@ -107,7 +110,7 @@ class BlindTest(TestCase):
         self.targets["R15"][1].metrics["p99_ms"] = 123456789
         self.validation["R15"][1].metrics["p99_ms"] = 123456789
         self.assertEqual(initial, list(plans(*args)))
-        self.assertEqual(len(initial), 16)
+        self.assertEqual(len(initial), 20)
         for arm in initial:
             self.assertNotRegex(arm["prefix"], r"private-|R[0-9]|123456789")
             self.assertFalse(any(e["source"] in TEST for e in arm["evidence"]))
@@ -115,13 +118,13 @@ class BlindTest(TestCase):
     def test_history_budget_and_matching(self):
         arms = {i["mode"]: i for i in plans(self.sources, self.profiles, ["R15"], MODES, [11])}
         sizes = {m: len(arm["evidence"]) for m, arm in arms.items()}
-        self.assertEqual(sizes, {"shift": 8, "winner": 4, "top2": 8, "full": 48})
+        self.assertEqual(sizes, {"shift": 8, "masked": 8, "winner": 4, "top2": 8, "full": 48})
         full = arms["full"]
         for arm in arms.values():
             self.assertEqual(arm["menu"], full["menu"])
             self.assertEqual(arm["initial"], full["initial"])
             self.assertEqual([e for e in arm["evidence"] if e["winner"]], arms["winner"]["evidence"])
-            self.assertTrue(all(e in full["evidence"] and not e["hidden"] for e in arm["evidence"]))
+            self.assertTrue(all({**e, "hidden": False} in full["evidence"] for e in arm["evidence"]))
         champs = {e["config"] for e in arms["winner"]["evidence"]}
         other = {e["config"] for e in arms["shift"]["evidence"] if not e["winner"]}
         self.assertEqual(len(other), 1)
@@ -130,6 +133,28 @@ class BlindTest(TestCase):
             configs = {e["config"] for e in arms["top2"]["evidence"] if e["source"] == w}
             order = sorted(self.sources[w], key=lambda i: (self.sources[w][i].metrics["p99_ms"], i))
             self.assertEqual(configs, set(order[:2]))
+
+    def test_mask_changes_only_the_extra_values(self):
+        for task in TEST:
+            for seed in (11, 23, 37):
+                pair = [plan(task, seed, m, self.sources, self.profiles[task])
+                        for m in ("shift", "masked")]
+                shown, hidden = pair
+                self.assertEqual(shown["menu"], hidden["menu"])
+                self.assertEqual(shown["initial"], hidden["initial"])
+                for a, b in zip(shown["evidence"], hidden["evidence"], strict=True):
+                    self.assertFalse(a["hidden"])
+                    self.assertEqual({**a, "hidden": not a["winner"]}, b)
+                count = 0
+                for a, b in zip(next_prompt(shown, {}, 4).splitlines(),
+                                next_prompt(hidden, {}, 4).splitlines(), strict=True):
+                    if a == b:
+                        continue
+                    count += 1
+                    label = a.split()[0]
+                    self.assertIn(label, shown["menu"])
+                    self.assertEqual(b, label + " ? ? ?")
+                self.assertEqual(count, 4)
 
     def test_unique_declared_answer_and_single_format_retry(self):
         label = next(k for k, i in self.item["menu"].items() if i != REF)
@@ -261,7 +286,7 @@ class BlindTest(TestCase):
             with patch("sys.argv", ["decide", "infer", *args, "--expected-model", "version"]):
                 decision.main()
                 decision.main()
-            self.assertEqual(client.complete_text.call_count, 16)
+            self.assertEqual(client.complete_text.call_count, 12)
             profile.reset_mock()
             with patch("sys.argv", ["decide", "score", *args]):
                 decision.main()
@@ -273,16 +298,22 @@ class BlindTest(TestCase):
         self.assertNotIn("private-", str(grid))
         with (self.data / "study" / "history.csv").open() as f:
             history = list(csv.DictReader(f))
-        self.assertEqual(len(history), 4 + 8 + 8 + 48)
+        self.assertEqual(len(history), 4 + 8 + 8)
+        self.assertEqual(sum(int(r["hidden"]) for r in history), 4)
         self.assertEqual(set(r["source"] for r in history), set(TRAIN))
         self.assertNotIn("private-", str(history))
         with (self.data / "study" / "steps.csv").open() as f:
             steps = list(csv.DictReader(f))
-        self.assertEqual(len(steps), (len(MODES) + 2) * 5)
+        self.assertEqual(len(steps), (len(DEFAULT_MODES) + 2) * 5)
         self.assertTrue(all(int(r["config"]) == REF for r in steps if r["step"] == "0"))
         result = self.data / "study" / "matrix" / "within-5pct"
-        self.assertEqual(len((result / "paths.csv").read_text().splitlines()), 8)
-        self.assertEqual(len((result / "paired.csv").read_text().splitlines()), 6)
+        replica = self.data / "study" / "validation" / "within-5pct"
+        with (result / "paths.csv").open() as f, (replica / "paths.csv").open() as g:
+            a, b = list(csv.DictReader(f)), list(csv.DictReader(g))
+        self.assertEqual(len(a), len(DEFAULT_MODES) + 3)
+        self.assertEqual([r["choices"] for r in a], [r["choices"] for r in b])
+        self.assertNotEqual(a[0]["limit_ms"], b[0]["limit_ms"])
+        self.assertEqual(len((result / "paired.csv").read_text().splitlines()), 4)
         for order in baselines(self.sources, {"rate": 144000, "burst": 0}).values():
             self.assertEqual(set(order), set(range(12)) - {REF})
 

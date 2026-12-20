@@ -11,7 +11,7 @@ from client.chat import ChatCompletions
 from .dataset import digest, features, load
 from .measure import GRID, TEST
 from .scoring import baselines, export_evidence, report, threshold
-from .search import MODES, ask, decode, next_prompt, plan
+from .search import DEFAULT_MODES, MODES, ask, decode, next_prompt, plan
 
 RETRYABLE = {"timeout", "network_error", "incomplete_stream", "invalid_choice", "repeat"}
 
@@ -111,9 +111,9 @@ def main():
     parser.add_argument("action", choices=("inspect", "infer", "score"))
     parser.add_argument("data", type=Path)
     parser.add_argument("--round", default="study")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23])
+    parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23, 37])
     parser.add_argument("--tasks", choices=TEST, nargs="+", default=list(TEST))
-    parser.add_argument("--modes", choices=MODES, nargs="+", default=list(MODES))
+    parser.add_argument("--modes", choices=MODES, nargs="+", default=list(DEFAULT_MODES))
     parser.add_argument("--budget", type=int, default=4)
     parser.add_argument("--expected-model")
     parser.add_argument("--effort")

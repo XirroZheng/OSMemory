@@ -167,7 +167,8 @@ def export_evidence(folder, sources, profiles, tables, heldout, items, paths):
     write_csv(folder / "grid.csv", grid)
     history = [
         dict(task=item["task"], seed=item["seed"], mode=item["mode"],
-             source=row["source"], config=row["config"], winner=int(row["winner"]))
+             source=row["source"], config=row["config"], winner=int(row["winner"]),
+             hidden=int(row["hidden"]))
         for item in items for row in item["evidence"]
     ]
     write_csv(folder / "history.csv", history)
@@ -242,7 +243,8 @@ def report(root, tables, paths, budget, tolerance):
         summary.append(stats)
     write_csv(root / "summary.csv", summary)
     contrasts = [
-        ("shift", "winner"), ("shift", "top2"), ("shift", "full"),
+        ("shift", "masked"), ("shift", "winner"), ("masked", "winner"),
+        ("shift", "top2"), ("shift", "full"),
         ("top2", "winner"), ("top2", "full"),
     ]
     paired = [compare(rows, a, b, budget) for a, b in contrasts if a in modes and b in modes]

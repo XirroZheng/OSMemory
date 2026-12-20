@@ -13,7 +13,8 @@ from .dataset import features
 from .measure import GRID, REF
 from .scoring import rank
 
-MODES = ("shift", "winner", "top2", "full")
+DEFAULT_MODES = ("shift", "masked", "winner")
+MODES = (*DEFAULT_MODES, "top2", "full")
 
 
 def values(m):
@@ -51,14 +52,17 @@ def plan(task, seed, mode, sources, profile):
     rng.shuffle(keys)
     limit = {"winner": 1, "top2": 2}.get(mode, len(GRID))
     selected = select(sources, target=task, sources=keys, rank=rank, limit=limit)
-    if mode == "shift":
+    if mode in ("shift", "masked"):
         selected = select_shift(
             selected, pairs=traffic_pairs(sources, features(profile)["burst"]),
             feasible=lambda m: rank(m)[0] == 0,
         )
+    hidden = set()
+    if mode == "masked":
+        hidden = {k for src in selected.values() for k in src.rows if k != src.winner}
     text, trace = render_history(
         selected, labels=labels, describe=lambda w: describe(sources[w]) + " GET/s",
-        values=values,
+        values=values, hidden_keys=hidden, mask="? ? ?",
     )
     menu = " ".join(f"{label}={GRID[i][0]}/{GRID[i][1]}" for i, label in labels.items())
     ref = profile[REF].metrics
@@ -71,7 +75,7 @@ def plan(task, seed, mode, sources, profile):
         "(100ms deadline) and batch >=3500 (5th percentile work units per 100ms).",
         "Menu letter=period_ms/weight: " + menu,
         "Columns: letter p99_ms ontime_pct batch. * marks the source winner.",
-        "Source histories (medians of three measurements):", text,
+        "Source histories (medians of three measurements, ? = withheld):", text,
         f"Target {describe(profile)} GET/s. Initial measurement: {labels[REF]} {values(ref)} "
         f"(throttled periods {ref['throttled_pct']:.1f}%, CPU pressure {ref['pressure_pct']:.1f}%).",
     ]
