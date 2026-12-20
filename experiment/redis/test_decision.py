@@ -27,7 +27,7 @@ def row(task, i, b):
     return {
         "trial": f"private-{task}-{i}-{b}",
         "workload": task,
-        "rate": (120000, 192000, 132000, 180000)[index // 2],
+        "rate": (120000, 192000, 144000, 168000)[index // 2],
         "burst": index % 2,
         "config": i,
         "settings": {"cpu.max": f"{600 * period} {1000 * period}", "cpu.weight": str(weight)},
@@ -52,7 +52,7 @@ class MeasurementTests(TestCase):
         self.assertEqual(sorted(matrix), sorted(jobs("matrix", 240000, 13)))
         self.assertNotEqual(matrix, list(jobs("matrix", 240000, 13)))
         profile = list(jobs("profile", 240000, 17))
-        self.assertEqual([r[2] for r in profile], [132000, 132000, 180000, 180000])
+        self.assertEqual([r[2] for r in profile], [144000, 144000, 168000, 168000])
         self.assertEqual({r[1] for r in jobs("sources", 240000, 12)}, set(TRAIN))
         self.assertFalse(set(TRAIN) & set(TEST))
         self.assertEqual(GRID[REF], (50, 100))
@@ -97,13 +97,13 @@ class BlindTest(TestCase):
         reader = self.enterContext(patch("experiment.redis.dataset.MemoryReader"))
         reader.side_effect = lambda root: Mock(trials=Mock(return_value=self.samples[root.parent.name]))
         self.sources, self.profiles, self.targets, self.dataset = load(self.data)
-        self.item = plan("R7", 11, "full", self.sources, self.profiles["R7"])
+        self.item = plan("R11", 11, "full", self.sources, self.profiles["R11"])
         self.request = dict(expected_model="version", timeout=4, stream=True)
 
     def test_target_grid_is_sealed(self):
         args = (self.sources, self.profiles, TEST, MODES, [11, 23])
         initial = list(plans(*args))
-        self.targets["R7"][1].metrics["p99_ms"] = 123456789
+        self.targets["R11"][1].metrics["p99_ms"] = 123456789
         self.assertEqual(initial, list(plans(*args)))
         self.assertEqual(len(initial), 32)
         for arm in initial:
@@ -111,7 +111,7 @@ class BlindTest(TestCase):
             self.assertFalse(any(e["source"] in TEST for e in arm["evidence"]))
 
     def test_mask_preserves_even_the_losing_results_of_past_winners(self):
-        arms = {i["mode"]: i for i in plans(self.sources, self.profiles, ["R7"], MODES, [11])}
+        arms = {i["mode"]: i for i in plans(self.sources, self.profiles, ["R11"], MODES, [11])}
         self.assertEqual([len(arms[m]["evidence"]) for m in MODES], [48, 48, 4, 0])
         full, masked = arms["full"], arms["masked"]
         self.assertEqual(full["menu"], masked["menu"])
@@ -139,12 +139,12 @@ class BlindTest(TestCase):
         samples = self.samples["sources"]
         for record in samples:
             if record.trial.workload == "R1":
-                record.trial.features["rate"] = 180000
+                record.trial.features["rate"] = 168000
         with self.assertRaisesRegex(ValueError, "source rates"):
             load(self.data)
 
     def test_finished_choice_cannot_leak_into_another_trajectory(self):
-        table = self.targets["R7"]
+        table = self.targets["R11"]
         menu = self.item["menu"]
         first = next(k for k, i in menu.items() if i != REF)
         table[menu[first]].metrics["p99_ms"] = 12345.67
@@ -170,7 +170,7 @@ class BlindTest(TestCase):
                 freeze(folder, **{**args, key: value})
 
     def test_only_own_results_visible_and_illegal_choices_fail(self):
-        table = self.targets["R7"]
+        table = self.targets["R11"]
         labels = {i: k for k, i in self.item["menu"].items()}
         table[1].metrics["p99_ms"] = 98765
         table[2].metrics["p99_ms"] = 99887
@@ -191,7 +191,7 @@ class BlindTest(TestCase):
         file = self.data / "answers.jsonl"
         labels = [k for k, i in self.item["menu"].items() if i != REF]
         client = Mock()
-        args = (file, self.item, self.targets["R7"], 3, self.request)
+        args = (file, self.item, self.targets["R11"], 3, self.request)
         client.complete_text.side_effect = [reply(labels[0]), ModelError("timeout"), KeyboardInterrupt]
         with self.assertRaises(KeyboardInterrupt):
             trajectory(*args, client)
@@ -204,7 +204,7 @@ class BlindTest(TestCase):
         self.assertEqual(result["errors"], ["timeout", "repeat"])
         self.assertEqual(len(result["choices"]), 2)
         self.assertEqual(result["tokens"], 90)
-        self.targets["R7"][result["choices"][0]].metrics["p99_ms"] += 100
+        self.targets["R11"][result["choices"][0]].metrics["p99_ms"] += 100
         with self.assertRaisesRegex(ValueError, "unexpected"):
             trajectory(*args)
 
@@ -213,7 +213,7 @@ class BlindTest(TestCase):
         def choose(msg, **kwargs):
             return reply(msg.split(": ")[-1][0])
         client.complete_text.side_effect = choose
-        args = [str(self.data), "--tasks", "R7", "--seeds", "11"]
+        args = [str(self.data), "--tasks", "R11", "--seeds", "11"]
         with patch.object(decision.ChatCompletions, "from_profile", return_value=client) as profile, \
                 patch("sys.stdout", new=StringIO()):
             with patch("sys.argv", ["decide", "infer", *args, "--expected-model", "version"]):
@@ -227,7 +227,7 @@ class BlindTest(TestCase):
         with (self.data / "study" / "grid.csv").open() as f:
             grid = list(csv.DictReader(f))
         self.assertEqual(len(grid), 48 + 1 + 12)
-        self.assertEqual({r["task"] for r in grid}, set(TRAIN) | {"R7"})
+        self.assertEqual({r["task"] for r in grid}, set(TRAIN) | {"R11"})
         self.assertNotIn("private-", str(grid))
         with (self.data / "study" / "steps.csv").open() as f:
             steps = list(csv.DictReader(f))
@@ -236,7 +236,7 @@ class BlindTest(TestCase):
         result = self.data / "study" / "within-5pct"
         self.assertEqual(len((result / "paths.csv").read_text().splitlines()), 8)
         self.assertEqual(len((result / "paired.csv").read_text().splitlines()), 4)
-        for order in baselines(self.sources, {"rate": 132000, "burst": 0}).values():
+        for order in baselines(self.sources, {"rate": 144000, "burst": 0}).values():
             self.assertEqual(set(order), set(range(12)) - {REF})
 
 

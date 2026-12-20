@@ -25,7 +25,7 @@ from memory.trials import ArchivedTrial, Trial, record_trial
 GRID = list(itertools.product([10, 50, 100], [50, 100, 200, 400]))
 REF = 5
 TRAIN = ("R1", "R2", "R3", "R4")
-TEST = ("R7", "R8", "R9", "R10")
+TEST = ("R11", "R12", "R13", "R14")
 BLOCKS = (1, 2, 3)
 FIELDS = ["linux.cgroup.cpu." + x for x in ("max", "weight", "stat", "pressure")]
 
@@ -132,7 +132,7 @@ def jobs(mode, cap, seed):
             yield 0, "C", rate, 0, REF
         return
     # Sources and targets are collected separately. A test workload never joins the archive of sources.
-    names, rates = (TRAIN, (50, 80)) if mode == "sources" else (TEST, (55, 75))
+    names, rates = (TRAIN, (50, 80)) if mode == "sources" else (TEST, (60, 70))
     workloads = [(w, cap * rates[i // 2] // 100, i % 2) for i, w in enumerate(names)]
     if mode == "profile":
         for workload in workloads:
