@@ -1,4 +1,4 @@
-"""Run and independently replay a blinded Redis tuning study."""
+"""Run and independently replay a blinded tuning study."""
 
 import argparse
 import json

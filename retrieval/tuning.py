@@ -75,7 +75,7 @@ def select(tables, *, target, sources, rank, limit) -> dict[str, SourceSelection
     return selected
 
 
-def select_shift(ranked, *, pairs, feasible) -> dict[str, SourceSelection]:
+def select_shift(ranked, *, pairs, feasible, exclude=()) -> dict[str, SourceSelection]:
     """Keep local winners plus one never-winner whose rank improves across paired sources.
 
     Each pair is (other condition, target-like condition). Supply the complete
@@ -87,6 +87,7 @@ def select_shift(ranked, *, pairs, feasible) -> dict[str, SourceSelection]:
         raise ValueError("pair every source exactly once")
     positions = {w: {k: i for i, k in enumerate(s.rows)} for w, s in ranked.items()}
     candidates = set.intersection(*(set(s.rows) for s in ranked.values()))
+    candidates.difference_update(exclude)
     candidates.difference_update(s.winner for s in ranked.values())
     eligible = [k for k in candidates if all(feasible(s.rows[k].metrics) for s in ranked.values())]
     if not eligible:

@@ -47,12 +47,12 @@ mkdir -m 700 "$D"
 git rev-parse HEAD > "$D/measurement.commit"
 git status --short > "$D/measurement.status"
 git diff HEAD > "$D/measurement.diff"
-gcc -O2 -Wall -Wextra -Werror experiment/redis/load.c -o "$D/load"
+gcc -O2 -Wall -Wextra -Werror experiment/tuning/load.c -o "$D/load"
 
 measure_redis() {
     systemd-run --wait --pipe --collect -p Delegate=yes -p RuntimeMaxSec=1800s \
         -p WorkingDirectory="$PWD" -E PYTHONPATH="$PWD" \
-        "$PYTHON" -B -m experiment.redis.measure "$@" --redis "$REDIS" --load "$D/load"
+        "$PYTHON" -B -m experiment.tuning.measure "$@" --redis "$REDIS" --load "$D/load"
 }
 # 环境改变时先校准，再确认下方容量标尺。
 # measure_redis ladder "$D/scale" --seconds 2 --warm 0 --seed 1001
@@ -67,11 +67,11 @@ measure_redis validation "$D/validation" --cap 240000 --seed 95003
 ## 调用与复核
 
 ~~~bash
-"$PYTHON" -B -m experiment.redis.decision inspect "$D"
+"$PYTHON" -B -m experiment.tuning.decision inspect "$D"
 # 仅 infer 使用主模型配置并产生费用。运行前确定预期回复名称。
-"$PYTHON" -B -m experiment.redis.decision infer "$D" --expected-model "$EXPECTED_MODEL" \
+"$PYTHON" -B -m experiment.tuning.decision infer "$D" --expected-model "$EXPECTED_MODEL" \
     --effort low --stream --workers 8 --timeout 90
-"$PYTHON" -B -m experiment.redis.decision score "$D"
+"$PYTHON" -B -m experiment.tuning.decision score "$D"
 ~~~
 
 - 计划参数 `--round`、`--tasks`、`--modes`、`--seeds`、`--budget` 在三个命令中保持一致。默认目录为 `study/`。推理前冻结数据摘要、各组布局和追溯记录、请求名称、预期返回名称和传输设置。名称一致也不能证明服务商内部版本恒定。

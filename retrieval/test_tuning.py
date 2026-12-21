@@ -120,6 +120,11 @@ class ShiftTests(TestCase):
                 self.assertEqual(list(source.rows), [self.order[name].winner, extra])
                 self.assertIs(source.rows[extra], self.tables[name][extra])
 
+    def test_exclude_previously_tried_candidate_without_changing_ranks(self):
+        result = select_shift(self.order, pairs=self.pairs, feasible=lambda m: True, exclude={3})
+        for source in result.values():
+            self.assertEqual(set(source.rows), {source.winner, 1})
+
     def test_reject_infeasible_candidate_and_broken_pairing(self):
         self.tables["A"][3].metrics["bad"] = True
         result = select_shift(self.order, pairs=self.pairs, feasible=lambda m: not m.get("bad"))

@@ -55,7 +55,7 @@ def plan(task, seed, mode, sources, profile):
     if mode in ("shift", "masked"):
         selected = select_shift(
             selected, pairs=traffic_pairs(sources, features(profile)["burst"]),
-            feasible=lambda m: rank(m)[0] == 0,
+            feasible=lambda m: rank(m)[0] == 0, exclude={REF},
         )
     hidden = set()
     if mode == "masked":
@@ -66,9 +66,10 @@ def plan(task, seed, mode, sources, profile):
     )
     menu = " ".join(f"{label}={GRID[i][0]}/{GRID[i][1]}" for i, label in labels.items())
     ref = profile[REF].metrics
+    name = features(profile)["service"].capitalize()
     lines = [
-        "Tune Redis GET after a workload change. Choose ONE new setting for the next trial.",
-        "Redis and a busy batch job share one logical CPU in sibling cgroups. Redis quota 60% "
+        f"Tune {name} GET after a workload change. Choose ONE new setting for the next trial.",
+        f"{name} and a busy batch job share one logical CPU in sibling cgroups. {name} quota 60% "
         "of the period. Batch weight 100, no cap. Steady is uniform. Burst repeats 3x for "
         "40ms then 0.5x for 160ms every 200ms.",
         "Find a near-minimum p99 in as few trials as possible. Require ontime >=99% "

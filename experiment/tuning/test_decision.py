@@ -25,6 +25,7 @@ def row(task, i, b):
     period, weight = GRID[i]
     index = (TRAIN + TEST).index(task)
     return {
+        "service": "redis",
         "trial": f"private-{task}-{i}-{b}",
         "workload": task,
         "rate": (120000, 120000, 192000, 192000, 150000, 174000)[index],
@@ -36,7 +37,7 @@ def row(task, i, b):
         "late": 0,
         "n": 1000,
         "progress": [4000] * 20,
-        "redis": {"nr_periods": 100, "nr_throttled": 50, "psi_usec": 1000000},
+        "foreground": {"nr_periods": 100, "nr_throttled": 50, "psi_usec": 1000000},
         "endpoints": ["2026-01-01T00:00:00+00:00", "2026-01-01T00:00:02+00:00"],
     }
 
@@ -63,7 +64,7 @@ class MeasurementTests(TestCase):
     def test_readback_and_invalid_measurements(self):
         raw = row("R1", REF, 1)
         ctx = {"records": [
-            {"target": {"locator": {"path": "/unit/redis"}}, "parameter_id": key, "value": value}
+            {"target": {"locator": {"path": "/unit/foreground"}}, "parameter_id": key, "value": value}
             for key, value in zip(FIELDS[:2], raw["settings"].values(), strict=True)
         ]}
         check_settings(ctx, raw["settings"])
@@ -87,7 +88,7 @@ class BlindTest(TestCase):
             folder = self.data / stage
             folder.mkdir()
             self.samples[stage] = []
-            manifest = dict(stage=stage, seed=len(stage), cap=240000, warm=1, seconds=4,
+            manifest = dict(stage=stage, service="redis", version="test", seed=list(BLOCKS).index(stage), cap=240000, warm=1, seconds=4,
                             git="v", status="", boot="b", kernel="k", python="p", sha256={}, trials={})
             for w in names:
                 records = ([sample(w, REF, 0)] if stage == "profile" else
@@ -98,11 +99,25 @@ class BlindTest(TestCase):
                 self.samples[stage].extend(records)
                 manifest["trials"][w] = trial_digest(records)
             (folder / "environment.json").write_text(json.dumps(manifest))
-        reader = self.enterContext(patch("experiment.redis.dataset.MemoryReader"))
+        reader = self.enterContext(patch("experiment.tuning.dataset.MemoryReader"))
         reader.side_effect = lambda root: Mock(trials=Mock(return_value=self.samples[root.parent.name]))
         self.sources, self.profiles, self.targets, self.validation, self.dataset = load(self.data)
         self.item = plan("R15", 11, "full", self.sources, self.profiles["R15"])
         self.request = dict(expected_model="version", timeout=4, stream=True)
+
+    def test_cross_service_data_is_rejected(self):
+        file = self.data / "sources" / "environment.json"
+        file.write_text(json.dumps({**json.loads(file.read_text()), "service": "nginx"}))
+        with self.assertRaisesRegex(ValueError, "disagree on service"):
+            load(self.data)
+
+    def test_each_service_uses_the_same_prompt_template(self):
+        profile = self.profiles["R15"]
+        for name in ("nginx", "memcached", "redis"):
+            for sample in profile[REF].samples:
+                sample.trial.features["service"] = name
+            arm = plan("R15", 11, "full", self.sources, profile)
+            self.assertEqual(arm["prefix"], self.item["prefix"].replace("Redis", name.capitalize()))
 
     def test_target_grid_is_sealed(self):
         args = (self.sources, self.profiles, TEST, MODES, [11, 23])
@@ -172,7 +187,9 @@ class BlindTest(TestCase):
 
     def test_manifest_and_changed_history(self):
         self.samples["sources"][0] = replace(self.samples["sources"][0], before="new")
-        self.assertNotEqual(load(self.data)[-1], self.dataset)
+        with self.assertRaisesRegex(ValueError, "changed sources"):
+            load(self.data)
+        self.samples["sources"][0] = replace(self.samples["sources"][0], before="pre")
         self.samples["matrix"][0] = replace(self.samples["matrix"][0], before="new")
         with self.assertRaisesRegex(ValueError, "changed matrix"):
             load(self.data)
@@ -184,7 +201,7 @@ class BlindTest(TestCase):
     def test_validation_cannot_reuse_primary_seed_or_replace_measurements(self):
         manifest = self.data / "validation" / "environment.json"
         saved = manifest.read_text()
-        manifest.write_text(json.dumps({**json.loads(saved), "seed": len("matrix")}))
+        manifest.write_text(json.dumps({**json.loads(saved), "seed": list(BLOCKS).index("matrix")}))
         with self.assertRaisesRegex(ValueError, "independent"):
             load(self.data)
         manifest.write_text(saved)
@@ -197,7 +214,11 @@ class BlindTest(TestCase):
         for record in samples:
             if record.trial.workload == "R1":
                 record.trial.features["rate"] = 168000
-        with self.assertRaisesRegex(ValueError, "source rates"):
+        file = self.data / "sources" / "environment.json"
+        manifest = json.loads(file.read_text())
+        manifest["trials"]["R1"] = trial_digest([r for r in samples if r.trial.workload == "R1"])
+        file.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "mismatched sources"):
             load(self.data)
 
     def test_finished_choice_cannot_leak_into_another_trajectory(self):
@@ -294,6 +315,9 @@ class BlindTest(TestCase):
         with (self.data / "study" / "grid.csv").open() as f:
             grid = list(csv.DictReader(f))
         self.assertEqual(len(grid), 48 + 1 + 12 + 12)
+        with (self.data / "study" / "windows.csv").open() as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 48 * 3 + 1 + 24 * 5)
+        self.assertEqual({r["service"] for r in grid}, {"redis"})
         self.assertEqual({r["task"] for r in grid}, set(TRAIN) | {"R15"})
         self.assertNotIn("private-", str(grid))
         with (self.data / "study" / "history.csv").open() as f:

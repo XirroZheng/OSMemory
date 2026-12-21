@@ -1,4 +1,4 @@
-"""Measure Redis inside a fresh, CPU-delegated systemd unit. See README."""
+"""Measure one service inside a fresh, CPU-delegated systemd unit. See README."""
 
 import argparse
 import hashlib
@@ -7,7 +7,6 @@ import json
 import os
 import platform
 import random
-import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -21,6 +20,8 @@ from pathlib import Path
 import collection
 from memory.store import sync
 from memory.trials import ArchivedTrial, Trial, record_trial
+
+from . import services
 
 GRID = list(itertools.product([10, 50, 100], [50, 100, 200, 400]))
 REF = 5
@@ -37,7 +38,7 @@ METRICS = ("p99_ms", "ontime_pct", "batch_p05", "throttled_pct", "pressure_pct")
 def config_id(settings):
     quota, period = map(int, settings["cpu.max"].split())
     if period % 1000 or quota * 5 != period * 3:
-        raise ValueError("unexpected Redis quota")
+        raise ValueError("unexpected foreground quota")
     return GRID.index((period // 1000, int(settings["cpu.weight"])))
 
 
@@ -45,16 +46,16 @@ def check_settings(ctx, readback):
     actual = {
         r["parameter_id"].removeprefix("linux.cgroup."): r["value"]
         for r in ctx["records"]
-        if r["parameter_id"] in FIELDS[:2] and Path(r["target"]["locator"]["path"]).name == "redis"
+        if r["parameter_id"] in FIELDS[:2] and Path(r["target"]["locator"]["path"]).name == "foreground"
     }
     if actual != readback:
-        raise ValueError("Redis settings changed during measurement")
+        raise ValueError("foreground settings changed during measurement")
 
 
 def trial_result(row):
     if config_id(row["settings"]) != row["config"]:
         raise ValueError("configuration disagrees with readback")
-    cpu = row["redis"]
+    cpu = row["foreground"]
     a, b = map(datetime.fromisoformat, row["endpoints"])
     if (
         row["n"] <= 0
@@ -64,7 +65,7 @@ def trial_result(row):
         or not row["progress"]
         or cpu["nr_periods"] <= 0
     ):
-        raise ValueError("invalid Redis measurement")
+        raise ValueError("invalid service measurement")
     values = (
         row["p99"],
         100 * (1 - row["late"] / row["n"]),
@@ -77,7 +78,7 @@ def trial_result(row):
         row["workload"],
         OBJECTIVE,
         row["block"],
-        {"rate": row["rate"], "burst": row["burst"]},
+        {k: row[k] for k in ("service", "rate", "burst")},
         row["settings"],
         dict(zip(METRICS, values, strict=True)),
     )
@@ -95,7 +96,7 @@ def cpu_groups():
         str(os.getpid())
     ]:
         raise RuntimeError("run in a new delegated service")
-    groups = [path / name for name in ("driver", "redis", "batch")]
+    groups = [path / name for name in ("driver", "foreground", "batch")]
     for g in groups:
         g.mkdir()
     (groups[0] / "cgroup.procs").write_text(str(os.getpid()))
@@ -109,26 +110,9 @@ def attach(group):
     (group / "cgroup.procs").write_text(str(os.getpid()))
 
 
-def preload(sock):
-    with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(4)
-        for _ in range(100):
-            try:
-                s.connect(str(sock))
-                break
-            except FileNotFoundError:
-                time.sleep(0.02)
-        with s.makefile("rb") as f:
-            for i in range(0, 100000, 256):
-                keys = range(i, min(i + 256, 100000))
-                s.sendall(b"".join(b"SET %05d " % j + b"x" * 256 + b"\r\n" for j in keys))
-                if any(f.readline() != b"+OK\r\n" for _ in keys):
-                    raise RuntimeError("preload failed")
-
-
 def jobs(mode, cap, seed):
     if mode == "ladder":
-        for rate in range(40000, 540001, 40000):
+        for rate in range(10000, 540001, 10000):
             yield 0, "C", rate, 0, REF
         return
     # Sources and targets are collected separately. A test workload never joins the archive of sources.
@@ -194,7 +178,7 @@ def run(args):
         return readback
 
     root = Path(collection.__file__).resolve().parents[1]
-    files = [Path(__file__), Path(__file__).with_name("load.c"), args.load, args.redis]
+    files = [Path(__file__), Path(services.__file__), Path(__file__).with_name("load.c"), args.load, args.binary]
     env = {
         "stage": args.mode,
         "cap": args.cap,
@@ -209,7 +193,8 @@ def run(args):
         "cpu": command("lscpu"),
         "mem": Path("/proc/meminfo").read_text().splitlines()[:3],
         "load": command("uptime"),
-        "redis": command(args.redis, "--version"),
+        "service": args.service,
+        "version": services.version(args.service, args.binary),
         "compiler": command("gcc", "--version"),
         "git": command("git", "-C", root, "rev-parse", "HEAD"),
         "status": command("git", "-C", root, "status", "--short"),
@@ -235,40 +220,24 @@ def run(args):
     manifest.write_text(json.dumps(env, indent=2))
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        sock, counter = tmp / "redis.sock", tmp / "counter"
+        counter = tmp / "counter"
 
         def spawn(g, *argv):
-            # This driver is single-threaded. Bind before Redis can create worker threads.
+            # This driver is single-threaded. Bind before the service starts any threads.
             p = stack.enter_context(
                 sp.Popen(argv, cwd=tmp, preexec_fn=lambda: attach(g))  # noqa: PLW1509
             )
             stack.callback(p.terminate)
             return p
 
-        redis = spawn(
-            fg,
-            args.redis,
-            "--port",
-            "0",
-            "--unixsocket",
-            sock,
-            "--save",
-            "",
-            "--appendonly",
-            "no",
-            "--loglevel",
-            "warning",
-            "--maxmemory",
-            "512mb",
-        )
-        preload(sock)
+        server, sock = services.start(args.service, args.binary, tmp, lambda *cmd: spawn(fg, *cmd))
         worker = spawn(bg, args.load, "background", counter)
         results = stack.enter_context((out / "rows.jsonl").open("x"))
         for b, name, rate, burst, i in jobs(args.mode, args.cap, args.seed):
             seed = args.seed + 137 * b
             readback = configure(i)
 
-            cmd = (args.load, sock, counter, str(rate), str(burst), str(seed))
+            cmd = (args.load, args.service, sock, counter, str(rate), str(burst), str(seed))
             if args.warm:
                 command(*cmd, str(args.warm))
             time.sleep(0.05 + random.Random(seed).random() * 0.1)
@@ -281,12 +250,13 @@ def run(args):
             check_settings(post, readback)
             if (
                 worker.poll() is not None
-                or redis.poll() is not None
+                or server.poll() is not None
                 or pre["observer"] != post["observer"]
             ):
                 raise RuntimeError("instance changed")
             row = dict(
                 trial=uuid.uuid4().hex,
+                service=args.service,
                 block=b,
                 workload=name,
                 rate=rate,
@@ -303,7 +273,7 @@ def run(args):
             row["endpoints"] = [pre["finished_at"], post["started_at"]]
             trial = trial_result(row)
             row["snapshots"] = record_trial(
-                pre, post, trial, root=out / "memory", experiment="redis"
+                pre, post, trial, root=out / "memory", experiment=args.service
             )
             samples.setdefault(name, []).append(ArchivedTrial(trial, *row["snapshots"]))
             print(json.dumps(row), file=results, flush=True)
@@ -315,7 +285,7 @@ def run(args):
                 round(y["p99"], 3),
                 round(y["send99"], 3),
                 round(y["late"] / y["n"], 4),
-                row["redis"]["nr_throttled"],
+                row["foreground"]["nr_throttled"],
                 flush=True,
             )
             if args.mode == "ladder" and (
@@ -332,12 +302,15 @@ if __name__ == "__main__":
     p.add_argument("mode", choices=("ladder", *BLOCKS))
     p.add_argument("output", type=Path)
     p.add_argument("--load", type=Path, required=True)
-    p.add_argument("--redis", type=Path, required=True)
+    p.add_argument("--service", choices=services.SERVICES, required=True)
+    p.add_argument("--binary", type=Path, required=True)
     p.add_argument("--cap", type=int)
     p.add_argument("--warm", type=int, default=1)
     p.add_argument("--seconds", type=int, default=4)
     p.add_argument("--seed", type=int, required=True)
     args = p.parse_args()
+    args.binary = args.binary.resolve(strict=True)
+    args.load = args.load.resolve(strict=True)
     if not 1 <= args.seconds <= 60 or not 0 <= args.warm <= 60:
         p.error("load requires 1–60 seconds and 0–60 seconds of warmup")
     if args.mode != "ladder" and (
