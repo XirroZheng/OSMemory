@@ -13,7 +13,7 @@ from .measure import GRID
 from .scoring import baselines, export_evidence, report, shared_candidates, threshold
 from .search import DEFAULT_MODES, MODES, ask, decode, next_prompt, plan
 
-RETRYABLE = {"timeout", "network_error", "incomplete_stream", "invalid_choice", "repeat"}
+MAX_ATTEMPTS = 2
 
 
 def plans(service, sources, profiles, tasks, modes, seeds):
@@ -53,7 +53,7 @@ def trajectory(path, item, table, budget, request, client=None):
     failure = None
     for step in range(1, budget + 1):
         prompt = next_prompt(item, feedback, budget)
-        for attempt in (1, 2):
+        for attempt in range(1, MAX_ATTEMPTS + 1):
             key = {"step": step, "attempt": attempt, "prompt_sha": digest(prompt)}
             if count < len(replies):
                 record = json.loads(replies[count])
@@ -73,10 +73,9 @@ def trajectory(path, item, table, budget, request, client=None):
                 tokens.append(usage)
                 if count == 1:
                     initial_tokens = usage
-            if failure:
-                errors.append(failure)
-            if failure not in RETRYABLE:
+            if failure is None:
                 break
+            errors.append(failure)
         if failure:
             break
         if not errors:
@@ -167,8 +166,8 @@ def main():
             "reasoning_effort": client.reasoning_effort,
             "timeout": args.timeout,
             "workers": args.workers,
-            "max_retries": 1,
-            "retryable": sorted(RETRYABLE),
+            "max_retries": MAX_ATTEMPTS - 1,
+            "retry_on": "any_failed_decision",
         }
     request = freeze(folder, dataset, items, args.budget, request)
     paths = run(folder, items, tables, args.budget, request, client=client, workers=args.workers)

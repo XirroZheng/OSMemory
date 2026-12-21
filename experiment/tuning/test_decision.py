@@ -404,11 +404,35 @@ class BlindTest(TestCase):
         ):
             self.assertEqual(decode(self.item, feedback, response, "version"), (None, problem))
 
-    def test_wrong_model_is_not_retried(self):
+    def test_failed_call_retries_the_same_prompt_and_replays_without_new_requests(self):
+        label = next(k for k, i in self.item["menu"].items() if i != REF)
+        for error in (
+            ModelError("http_error", 503),
+            ModelError("invalid_response"),
+            ModelError("incomplete_stream"),
+        ):
+            with self.subTest(error=error):
+                args = (self.data / str(error), self.item, self.targets["R15"], 1, self.request)
+                client = Mock()
+                client.complete_text.side_effect = [error, reply(label)]
+                result = trajectory(*args, client)
+                self.assertEqual(result["attempts"], 2)
+                self.assertEqual(result["errors"], [str(error)])
+                self.assertEqual(result["choices"], [self.item["menu"][label]])
+                self.assertEqual(result["first_try_steps"], 0)
+                self.assertEqual(
+                    client.complete_text.call_args_list[0], client.complete_text.call_args_list[1]
+                )
+                self.assertEqual(trajectory(*args), result)
+                self.assertEqual(trajectory(*args, client), result)
+                self.assertEqual(client.complete_text.call_count, 2)
+
+    def test_wrong_model_never_counts_as_a_choice(self):
         client = Mock()
         client.complete_text.return_value = dict(reply("A"), model="different")
         result = trajectory(self.data / "changed", self.item, self.targets["R15"], 4, self.request, client)
-        self.assertEqual(client.complete_text.call_count, 1)
+        self.assertEqual(client.complete_text.call_count, 2)
+        self.assertEqual(result["errors"], ["unverified_model", "unverified_model"])
         self.assertEqual(result["error"], "unverified_model")
         self.assertEqual(result["choices"], [])
 
