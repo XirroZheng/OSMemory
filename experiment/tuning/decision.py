@@ -10,7 +10,7 @@ from client.chat import ChatCompletions
 
 from .dataset import digest, features, load
 from .measure import GRID, TEST
-from .scoring import baselines, export_evidence, report, threshold
+from .scoring import baselines, export_evidence, report, shared_candidates, threshold
 from .search import DEFAULT_MODES, MODES, ask, decode, next_prompt, plan
 
 RETRYABLE = {"timeout", "network_error", "incomplete_stream", "invalid_choice", "repeat"}
@@ -27,7 +27,7 @@ def plans(sources, profiles, tasks, modes, seeds):
 
 def freeze(folder, dataset, items, budget, request):
     path = folder / "plan.json"
-    header = dict(dataset=dataset, arms=items, budget=budget, transport=request)
+    header = {"dataset": dataset, "arms": items, "budget": budget, "transport": request}
     if not path.exists():
         if request is None:
             raise ValueError("no saved study to score")
@@ -54,7 +54,7 @@ def trajectory(path, item, table, budget, request, client=None):
     for step in range(1, budget + 1):
         prompt = next_prompt(item, feedback, budget)
         for attempt in (1, 2):
-            key = dict(step=step, attempt=attempt, prompt_sha=digest(prompt))
+            key = {"step": step, "attempt": attempt, "prompt_sha": digest(prompt)}
             if count < len(replies):
                 record = json.loads(replies[count])
                 if record["key"] != key:
@@ -63,7 +63,7 @@ def trajectory(path, item, table, budget, request, client=None):
             elif client is not None:
                 reply = ask(client, prompt, request)
                 with path.open("a") as f:
-                    print(json.dumps(dict(key=key, reply=reply), allow_nan=False), file=f)
+                    print(json.dumps({"key": key, "reply": reply}, allow_nan=False), file=f)
             else:
                 raise ValueError(f"incomplete log: {path}")
             count += 1
@@ -87,17 +87,26 @@ def trajectory(path, item, table, budget, request, client=None):
         feedback[label] = table[config].metrics
     if count < len(replies):
         raise ValueError(f"surplus replies in {path}")
-    return dict(task=item["task"], mode=item["mode"], seed=item["seed"], choices=choices,
-                error=failure, attempts=count, errors=errors, tokens=sum(tokens) if tokens else None,
-                usage_n=len(tokens), initial_tokens=initial_tokens,
-                first_try_steps=first_try_steps, through_step=through_step)
+    return {
+        "task": item["task"],
+        "mode": item["mode"],
+        "seed": item["seed"],
+        "choices": choices,
+        "error": failure,
+        "attempts": count,
+        "errors": errors,
+        "tokens": sum(tokens) if tokens else None,
+        "usage_n": len(tokens),
+        "initial_tokens": initial_tokens,
+        "first_try_steps": first_try_steps,
+        "through_step": through_step,
+    }
 
 
 def run(folder, items, tables, budget, request, *, client=None, workers=1):
     def execute(item):
         name = "{task}-{seed}-{mode}".format(**item)
-        result = trajectory(folder / (name + ".jsonl"), item, tables[item["task"]],
-                            budget, request, client)
+        result = trajectory(folder / (name + ".jsonl"), item, tables[item["task"]], budget, request, client)
         if client is not None:
             print(name, len(result["choices"]), result["error"] or "complete", flush=True)
         return result
@@ -130,6 +139,8 @@ def main():
         parser.error("invalid budget, timeout or worker count")
     sources, profiles, targets, validation, dataset = load(args.data)
     items = list(plans(sources, profiles, args.tasks, args.modes, args.seeds))
+    service = features(profiles[args.tasks[0]])["service"]
+    candidates = shared_candidates(items)
     tables = {w: targets[w] for w in args.tasks}
     heldout = {w: validation[w] for w in args.tasks}
     for w in args.tasks:
@@ -137,7 +148,7 @@ def main():
         threshold(heldout[w], 0.05)
     folder = args.data / args.round
     if args.action == "inspect":
-        print(dataset, len(items), "paths,", len(items) * args.budget, "decision slots")
+        print(service, dataset, len(items), "paths,", len(items) * args.budget, "decision slots")
         for item in items:
             print(item["task"], item["seed"], item["mode"], len(item["evidence"]), digest(item["prefix"]))
         return
@@ -148,26 +159,46 @@ def main():
         client = ChatCompletions.from_profile()
         if args.effort:
             client.reasoning_effort = args.effort
-        request = dict(model=client.model, expected_model=args.expected_model, stream=args.stream,
-                       reasoning_effort=client.reasoning_effort, timeout=args.timeout,
-                       workers=args.workers, max_retries=1, retryable=sorted(RETRYABLE))
+        request = {
+            "model": client.model,
+            "expected_model": args.expected_model,
+            "stream": args.stream,
+            "reasoning_effort": client.reasoning_effort,
+            "timeout": args.timeout,
+            "workers": args.workers,
+            "max_retries": 1,
+            "retryable": sorted(RETRYABLE),
+        }
     request = freeze(folder, dataset, items, args.budget, request)
     paths = run(folder, items, tables, args.budget, request, client=client, workers=args.workers)
     if client is not None:
         return
     for task in args.tasks:
         for mode, order in baselines(sources, features(profiles[task])).items():
-            paths.append(dict(task=task, mode=mode, seed=None, choices=order[:args.budget],
-                              error=None, attempts=0, errors=[], tokens=None, usage_n=0,
-                              initial_tokens=None, first_try_steps=None, through_step=None))
-    export_evidence(folder, sources, profiles, tables, heldout, items, paths)
+            paths.append(
+                {
+                    "task": task,
+                    "mode": mode,
+                    "seed": None,
+                    "choices": order[: args.budget],
+                    "error": None,
+                    "attempts": 0,
+                    "errors": [],
+                    "tokens": None,
+                    "usage_n": 0,
+                    "initial_tokens": None,
+                    "first_try_steps": None,
+                    "through_step": None,
+                }
+            )
+    export_evidence(service, folder, sources, profiles, tables, heldout, items, paths)
     # Replay the same decisions against a second grid. Its measurements never feed back.
     for stage, grid in (("matrix", tables), ("validation", heldout)):
         for tolerance in (0.05, 0.10):
             root = folder / stage / f"within-{round(tolerance * 100)}pct"
             root.mkdir(parents=True, exist_ok=True)
             print(stage, tolerance)
-            for row in report(root, grid, paths, args.budget, tolerance):
+            for row in report(service, root, grid, paths, args.budget, tolerance, candidates):
                 print(row)
 
 

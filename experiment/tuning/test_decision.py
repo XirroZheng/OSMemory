@@ -16,8 +16,28 @@ from retrieval.tuning import Evidence
 from . import decision
 from .dataset import load
 from .decision import freeze, plans, trajectory
-from .measure import BLOCKS, FIELDS, GRID, METRICS, REF, TEST, TRAIN, check_settings, jobs, trial_digest, trial_result
-from .scoring import baselines, compare, evaluate, random_search, report, search_usage
+from .measure import (
+    BLOCKS,
+    FIELDS,
+    GRID,
+    METRICS,
+    REF,
+    TEST,
+    TRAIN,
+    check_settings,
+    jobs,
+    trial_digest,
+    trial_result,
+)
+from .scoring import (
+    baselines,
+    candidate_stats,
+    compare,
+    evaluate,
+    random_search,
+    report,
+    search_usage,
+)
 from .search import DEFAULT_MODES, MODES, decode, next_prompt, plan
 
 
@@ -63,10 +83,12 @@ class MeasurementTests(TestCase):
 
     def test_readback_and_invalid_measurements(self):
         raw = row("R1", REF, 1)
-        ctx = {"records": [
-            {"target": {"locator": {"path": "/unit/foreground"}}, "parameter_id": key, "value": value}
-            for key, value in zip(FIELDS[:2], raw["settings"].values(), strict=True)
-        ]}
+        ctx = {
+            "records": [
+                {"target": {"locator": {"path": "/unit/foreground"}}, "parameter_id": key, "value": value}
+                for key, value in zip(FIELDS[:2], raw["settings"].values(), strict=True)
+            ]
+        }
         check_settings(ctx, raw["settings"])
         ctx["records"][0]["value"] = "max 100000"
         with self.assertRaises(ValueError):
@@ -77,7 +99,7 @@ class MeasurementTests(TestCase):
 
 
 def reply(letter):
-    return dict(raw=letter, model="version", finish="stop", usage={"prompt_tokens": 30})
+    return {"raw": letter, "model": "version", "finish": "stop", "usage": {"prompt_tokens": 30}}
 
 
 class BlindTest(TestCase):
@@ -88,14 +110,40 @@ class BlindTest(TestCase):
             folder = self.data / stage
             folder.mkdir()
             self.samples[stage] = []
-            manifest = dict(stage=stage, service="redis", version="test", seed=list(BLOCKS).index(stage), cap=240000, warm=1, seconds=4,
-                            git="v", status="", boot="b", kernel="k", python="p", sha256={}, trials={})
+            manifest = {
+                "stage": stage,
+                "service": "redis",
+                "version": "test",
+                "seed": list(BLOCKS).index(stage),
+                "cap": 240000,
+                "warm": 1,
+                "seconds": 4,
+                "git": "v",
+                "status": "",
+                "boot": "b",
+                "kernel": "k",
+                "python": "p",
+                "sha256": {},
+                "trials": {},
+            }
             for w in names:
-                records = ([sample(w, REF, 0)] if stage == "profile" else
-                           [sample(w, i, b) for b in BLOCKS[stage] for i in range(len(GRID))])
+                records = (
+                    [sample(w, REF, 0)]
+                    if stage == "profile"
+                    else [sample(w, i, b) for b in BLOCKS[stage] for i in range(len(GRID))]
+                )
                 if stage == "validation":
                     for record in records:
                         record.trial.metrics["p99_ms"] += 10
+                records = [
+                    replace(
+                        r,
+                        before=f"{stage}-{r.trial.trial_id}-before",
+                        after=f"{stage}-{r.trial.trial_id}-after",
+                        trial=replace(r.trial, trial_id=f"{stage}-{r.trial.trial_id}"),
+                    )
+                    for r in records
+                ]
                 self.samples[stage].extend(records)
                 manifest["trials"][w] = trial_digest(records)
             (folder / "environment.json").write_text(json.dumps(manifest))
@@ -103,7 +151,7 @@ class BlindTest(TestCase):
         reader.side_effect = lambda root: Mock(trials=Mock(return_value=self.samples[root.parent.name]))
         self.sources, self.profiles, self.targets, self.validation, self.dataset = load(self.data)
         self.item = plan("R15", 11, "full", self.sources, self.profiles["R15"])
-        self.request = dict(expected_model="version", timeout=4, stream=True)
+        self.request = {"expected_model": "version", "timeout": 4, "stream": True}
 
     def test_cross_service_data_is_rejected(self):
         file = self.data / "sources" / "environment.json"
@@ -118,6 +166,16 @@ class BlindTest(TestCase):
                 sample.trial.features["service"] = name
             arm = plan("R15", 11, "full", self.sources, profile)
             self.assertEqual(arm["prefix"], self.item["prefix"].replace("Redis", name.capitalize()))
+
+    def test_one_reused_snapshot_rejected_even_with_recomputed_digest(self):
+        records = self.samples["validation"]
+        records[0] = replace(records[0], before=self.samples["matrix"][0].before)
+        file = self.data / "validation" / "environment.json"
+        manifest = json.loads(file.read_text())
+        manifest["trials"]["R15"] = trial_digest([r for r in records if r.trial.workload == "R15"])
+        file.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "reuses"):
+            load(self.data)
 
     def test_target_grid_is_sealed(self):
         args = (self.sources, self.profiles, TEST, MODES, [11, 23])
@@ -152,8 +210,7 @@ class BlindTest(TestCase):
     def test_mask_changes_only_the_extra_values(self):
         for task in TEST:
             for seed in (11, 23, 37):
-                pair = [plan(task, seed, m, self.sources, self.profiles[task])
-                        for m in ("shift", "masked")]
+                pair = [plan(task, seed, m, self.sources, self.profiles[task]) for m in ("shift", "masked")]
                 shown, hidden = pair
                 self.assertEqual(shown["menu"], hidden["menu"])
                 self.assertEqual(shown["initial"], hidden["initial"])
@@ -161,8 +218,11 @@ class BlindTest(TestCase):
                     self.assertFalse(a["hidden"])
                     self.assertEqual({**a, "hidden": not a["winner"]}, b)
                 count = 0
-                for a, b in zip(next_prompt(shown, {}, 4).splitlines(),
-                                next_prompt(hidden, {}, 4).splitlines(), strict=True):
+                for a, b in zip(
+                    next_prompt(shown, {}, 4).splitlines(),
+                    next_prompt(hidden, {}, 4).splitlines(),
+                    strict=True,
+                ):
                     if a == b:
                         continue
                     count += 1
@@ -186,10 +246,11 @@ class BlindTest(TestCase):
         self.assertEqual(client.complete_text.call_args_list[0], client.complete_text.call_args_list[1])
 
     def test_manifest_and_changed_history(self):
-        self.samples["sources"][0] = replace(self.samples["sources"][0], before="new")
+        original = self.samples["sources"][0]
+        self.samples["sources"][0] = replace(original, before="new")
         with self.assertRaisesRegex(ValueError, "changed sources"):
             load(self.data)
-        self.samples["sources"][0] = replace(self.samples["sources"][0], before="pre")
+        self.samples["sources"][0] = original
         self.samples["matrix"][0] = replace(self.samples["matrix"][0], before="new")
         with self.assertRaisesRegex(ValueError, "changed matrix"):
             load(self.data)
@@ -243,7 +304,7 @@ class BlindTest(TestCase):
         freeze(folder, self.dataset, [self.item], 4, self.request)
         self.assertEqual(freeze(folder, self.dataset, [self.item], 4, None), self.request)
         for key, value in (("dataset", "new"), ("budget", 3), ("request", {}), ("items", [])):
-            args = dict(dataset=self.dataset, budget=4, request=self.request, items=[self.item])
+            args = {"dataset": self.dataset, "budget": 4, "request": self.request, "items": [self.item]}
             with self.assertRaises(ValueError):
                 freeze(folder, **{**args, key: value})
 
@@ -259,8 +320,10 @@ class BlindTest(TestCase):
         self.assertNotIn(labels[REF], msg.split("Allowed letters: ")[1].splitlines()[0])
         self.assertNotIn(labels[1], msg.split("Allowed letters: ")[1].splitlines()[0])
         for response, problem in (
-            (reply(labels[REF]), "repeat"), (reply(labels[1]), "repeat"),
-            (reply("AA"), "invalid_choice"), (dict(reply("A"), model="other"), "unverified_model"),
+            (reply(labels[REF]), "repeat"),
+            (reply(labels[1]), "repeat"),
+            (reply("AA"), "invalid_choice"),
+            (dict(reply("A"), model="other"), "unverified_model"),
             (dict(reply("A"), finish="length"), "invalid_choice"),
         ):
             self.assertEqual(decode(self.item, feedback, response, "version"), (None, problem))
@@ -268,8 +331,7 @@ class BlindTest(TestCase):
     def test_wrong_model_is_not_retried(self):
         client = Mock()
         client.complete_text.return_value = dict(reply("A"), model="different")
-        result = trajectory(self.data / "changed", self.item, self.targets["R15"], 4,
-                            self.request, client)
+        result = trajectory(self.data / "changed", self.item, self.targets["R15"], 4, self.request, client)
         self.assertEqual(client.complete_text.call_count, 1)
         self.assertEqual(result["error"], "unverified_model")
         self.assertEqual(result["choices"], [])
@@ -298,12 +360,16 @@ class BlindTest(TestCase):
 
     def test_cli_and_offline_score(self):
         client = Mock(model="m", reasoning_effort="low")
+
         def choose(msg, **kwargs):
             return reply("FINAL=" + msg.split("Allowed letters: ")[1][0])
+
         client.complete_text.side_effect = choose
         args = [str(self.data), "--tasks", "R15", "--seeds", "11"]
-        with patch.object(decision.ChatCompletions, "from_profile", return_value=client) as profile, \
-                patch("sys.stdout", new=StringIO()):
+        with (
+            patch.object(decision.ChatCompletions, "from_profile", return_value=client) as profile,
+            patch("sys.stdout", new=StringIO()),
+        ):
             with patch("sys.argv", ["decide", "infer", *args, "--expected-model", "version"]):
                 decision.main()
                 decision.main()
@@ -324,7 +390,7 @@ class BlindTest(TestCase):
             history = list(csv.DictReader(f))
         self.assertEqual(len(history), 4 + 8 + 8)
         self.assertEqual(sum(int(r["hidden"]) for r in history), 4)
-        self.assertEqual(set(r["source"] for r in history), set(TRAIN))
+        self.assertEqual({r["source"] for r in history}, set(TRAIN))
         self.assertNotIn("private-", str(history))
         with (self.data / "study" / "steps.csv").open() as f:
             steps = list(csv.DictReader(f))
@@ -335,6 +401,11 @@ class BlindTest(TestCase):
         with (result / "paths.csv").open() as f, (replica / "paths.csv").open() as g:
             a, b = list(csv.DictReader(f)), list(csv.DictReader(g))
         self.assertEqual(len(a), len(DEFAULT_MODES) + 3)
+        self.assertEqual(len({r["candidate"] for r in a if r["seed"]}), 1)
+        self.assertTrue(a[0]["candidate"])
+        self.assertEqual({r["service"] for r in a + b}, {"redis"})
+        with (self.data / "study" / "menus.csv").open() as f:
+            self.assertEqual(len(list(csv.DictReader(f))), len(GRID))
         self.assertEqual([r["choices"] for r in a], [r["choices"] for r in b])
         self.assertNotEqual(a[0]["limit_ms"], b[0]["limit_ms"])
         self.assertEqual(len((result / "paired.csv").read_text().splitlines()), 4)
@@ -344,8 +415,10 @@ class BlindTest(TestCase):
 
 class ScoringTests(TestCase):
     def setUp(self):
-        self.table = {i: Evidence({"p99_ms": ms, "ontime_pct": 99, "batch_p05": 3500}, ())
-                      for i, ms in enumerate([100, 105, 1, 115, 120, 130])}
+        self.table = {
+            i: Evidence({"p99_ms": ms, "ontime_pct": 99, "batch_p05": 3500}, ())
+            for i, ms in enumerate([100, 105, 1, 115, 120, 130])
+        }
         self.table[2].metrics["batch_p05"] = 3499
 
     def test_hit_miss_and_censoring(self):
@@ -362,28 +435,48 @@ class ScoringTests(TestCase):
         with self.assertRaisesRegex(ValueError, "no feasible"):
             evaluate(self.table, [], 3, 0.05)
 
+    def test_candidate_seen_before_stop_after_stop_or_incomplete(self):
+        for choices, first, tried in (
+            ([0], 1, 1),
+            ([1, 0], 2, 0),
+            ([1], None, 0),
+            ([3], None, None),
+            ([2, 3, 4], None, 0),
+        ):
+            result = evaluate(self.table, choices, 3, 0.05)
+            stats = candidate_stats(0, self.table, choices, result)
+            self.assertEqual(
+                stats,
+                {"candidate": 0, "candidate_good": 1, "candidate_first": first, "candidate_by_stop": tried},
+            )
+
     def test_token_accounting_stops_at_hit_or_exhaustion(self):
         path = {"first_try_steps": 1, "through_step": [50, 170, 260]}
-        for choices, stop, first in (([0, 2, 3], 50, 1), ([2, 1, 3], 170, None),
-                                     ([2, 3, 4], 260, None), ([2, 3], None, None)):
+        for choices, stop, first in (
+            ([0, 2, 3], 50, 1),
+            ([2, 1, 3], 170, None),
+            ([2, 3, 4], 260, None),
+            ([2, 3], None, None),
+        ):
             result = evaluate(self.table, choices, 3, 0.05)
-            self.assertEqual(search_usage(path, result, 3),
-                             {"first_try_cost": first, "stop_tokens": stop})
+            self.assertEqual(search_usage(path, result, 3), {"first_try_cost": first, "stop_tokens": stop})
 
     def test_random_curve_and_reference(self):
         result = random_search(self.table, 2, 0.05)
-        self.assertAlmostEqual(result["hit1"], .4)
-        self.assertAlmostEqual(result["hit2"], .7)
+        self.assertAlmostEqual(result["hit1"], 0.4)
+        self.assertAlmostEqual(result["hit2"], 0.7)
         self.assertAlmostEqual(result["cost"], 1.9)
         self.table[REF].metrics["p99_ms"] = 100
         self.assertEqual(random_search(self.table, 2, 0.05)["cost"], 0)
         self.assertEqual(evaluate(self.table, [], 2, 0.05)["first"], 0)
 
     def test_early_failures_contribute_to_observed_rounds_and_bounds(self):
-        rows = [dict(task="t", seed=1, mode="none", choices=[2]),
-                dict(task="t", seed=2, mode="none", choices=[0, 1, 2])]
+        rows = [
+            {"task": "t", "seed": 1, "mode": "none", "choices": [2]},
+            {"task": "t", "seed": 2, "mode": "none", "choices": [0, 1, 2]},
+        ]
         with TemporaryDirectory() as tmp:
-            summary = report(Path(tmp), {"t": self.table}, rows, 3, 0.05)[0]
+            summary = report("redis", Path(tmp), {"t": self.table}, rows, 3, 0.05, {})[0]
         self.assertEqual(summary["hit1"], 0.5)
         self.assertEqual(summary["hit1_n"], 2)
         self.assertEqual(summary["hit2_n"], 1)
@@ -392,8 +485,8 @@ class ScoringTests(TestCase):
 
     def test_unknown_pair_is_bounded_not_imputed(self):
         rows = [
-            dict(task="T", seed=1, mode="shift", tested=2, cost=None, hit4=None),
-            dict(task="T", seed=1, mode="winner", tested=4, cost=3, hit4=1),
+            {"task": "T", "seed": 1, "mode": "shift", "tested": 2, "cost": None, "hit4": None},
+            {"task": "T", "seed": 1, "mode": "winner", "tested": 4, "cost": 3, "hit4": 1},
         ]
         result = compare(rows, "shift", "winner", 4)
         self.assertIsNone(result["cost_delta"])
@@ -403,7 +496,16 @@ class ScoringTests(TestCase):
         rows = []
         for task, seed, a, b in (("x", 1, 1, 2), ("x", 2, 1, 2), ("y", 1, 5, 2), ("y", 2, None, 1)):
             for mode, cost in (("shift", a), ("winner", b)):
-                rows.append(dict(task=task, seed=seed, mode=mode, cost=cost, tested=4 if cost else 1, hit4=cost != 5))
+                rows.append(
+                    {
+                        "task": task,
+                        "seed": seed,
+                        "mode": mode,
+                        "cost": cost,
+                        "tested": 4 if cost else 1,
+                        "hit4": cost != 5,
+                    }
+                )
         result = compare(rows, "shift", "winner", 4)
         self.assertEqual(result["paired"], 3)
         self.assertEqual(result["cost_delta"], 1)

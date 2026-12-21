@@ -54,35 +54,54 @@ def plan(task, seed, mode, sources, profile):
     selected = select(sources, target=task, sources=keys, rank=rank, limit=limit)
     if mode in ("shift", "masked"):
         selected = select_shift(
-            selected, pairs=traffic_pairs(sources, features(profile)["burst"]),
-            feasible=lambda m: rank(m)[0] == 0, exclude={REF},
+            selected,
+            pairs=traffic_pairs(sources, features(profile)["burst"]),
+            feasible=lambda m: rank(m)[0] == 0,
+            exclude={REF},
         )
     hidden = set()
     if mode == "masked":
         hidden = {k for src in selected.values() for k in src.rows if k != src.winner}
     text, trace = render_history(
-        selected, labels=labels, describe=lambda w: describe(sources[w]) + " GET/s",
-        values=values, hidden_keys=hidden, mask="? ? ?",
+        selected,
+        labels=labels,
+        describe=lambda w: describe(sources[w]) + " GET/s",
+        values=values,
+        hidden_keys=hidden,
+        mask="? ? ?",
     )
     menu = " ".join(f"{label}={GRID[i][0]}/{GRID[i][1]}" for i, label in labels.items())
     ref = profile[REF].metrics
     name = features(profile)["service"].capitalize()
     lines = [
         f"Tune {name} GET after a workload change. Choose ONE new setting for the next trial.",
-        f"{name} and a busy batch job share one logical CPU in sibling cgroups. {name} quota 60% "
-        "of the period. Batch weight 100, no cap. Steady is uniform. Burst repeats 3x for "
-        "40ms then 0.5x for 160ms every 200ms.",
-        "Find a near-minimum p99 in as few trials as possible. Require ontime >=99% "
-        "(100ms deadline) and batch >=3500 (5th percentile work units per 100ms).",
+        (
+            f"{name} and a busy batch job share one logical CPU in sibling cgroups. {name} quota 60% "
+            "of the period. Batch weight 100, no cap. Steady is uniform. Burst repeats 3x for "
+            "40ms then 0.5x for 160ms every 200ms."
+        ),
+        (
+            "Find a near-minimum p99 in as few trials as possible. Require ontime >=99% "
+            "(100ms deadline) and batch >=3500 (5th percentile work units per 100ms)."
+        ),
         "Menu letter=period_ms/weight: " + menu,
         "Columns: letter p99_ms ontime_pct batch. * marks the source winner.",
-        "Source histories (medians of three measurements, ? = withheld):", text,
-        f"Target {describe(profile)} GET/s. Initial measurement: {labels[REF]} {values(ref)} "
-        f"(throttled periods {ref['throttled_pct']:.1f}%, CPU pressure {ref['pressure_pct']:.1f}%).",
+        "Source histories (medians of three measurements, ? = withheld):",
+        text,
+        (
+            f"Target {describe(profile)} GET/s. Initial measurement: {labels[REF]} {values(ref)} "
+            f"(throttled periods {ref['throttled_pct']:.1f}%, CPU pressure {ref['pressure_pct']:.1f}%)."
+        ),
     ]
-    return dict(task=task, seed=seed, mode=mode, prefix="\n".join(lines),
-                menu={label: i for i, label in labels.items()}, evidence=trace,
-                initial=profile[REF].samples[0].trial.trial_id)
+    return {
+        "task": task,
+        "seed": seed,
+        "mode": mode,
+        "prefix": "\n".join(lines),
+        "menu": {label: i for i, label in labels.items()},
+        "evidence": trace,
+        "initial": profile[REF].samples[0].trial.trial_id,
+    }
 
 
 def next_prompt(item, feedback, budget):

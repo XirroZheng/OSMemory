@@ -16,13 +16,12 @@ def rank(metrics):
 
 def baselines(sources, profile):
     """Two deterministic orders, using only the four source grids and target features."""
+
     def distance(w):
         f = features(sources[w])
         return f["burst"] != profile["burst"], abs(f["rate"] - profile["rate"]), f["rate"]
 
-    orders = {
-        w: sorted(table, key=lambda i: (rank(table[i].metrics), i)) for w, table in sources.items()
-    }
+    orders = {w: sorted(table, key=lambda i: (rank(table[i].metrics), i)) for w, table in sources.items()}
     nearest = orders[min(sources, key=distance)]
     consensus = sorted(nearest, key=lambda i: (sum(order.index(i) for order in orders.values()), i))
     return {
@@ -40,7 +39,7 @@ def threshold(table, tolerance):
 
 def evaluate(table, choices, budget, tolerance):
     """T=0 for an adequate starting point, B+1 for a complete miss, None if unknown."""
-    if len(set([REF, *choices])) != len(choices) + 1 or len(choices) > budget:
+    if len({REF, *choices}) != len(choices) + 1 or len(choices) > budget:
         raise ValueError("expected distinct new choices within budget")
     limit = threshold(table, tolerance)
     first, best_ms, violations = None, None, 0
@@ -72,10 +71,7 @@ def random_search(table, budget, tolerance):
     limit = threshold(table, tolerance)
     good = {i for i, x in table.items() if not rank(x.metrics)[0] and x.metrics["p99_ms"] <= limit}
     n = len(table) - 1
-    prob = [
-        1.0 if REF in good else 1 - comb(n - len(good), k) / comb(n, k)
-        for k in range(budget + 1)
-    ]
+    prob = [1.0 if REF in good else 1 - comb(n - len(good), k) / comb(n, k) for k in range(budget + 1)]
     return {"cost": sum(1 - p for p in prob), **{f"hit{k}": prob[k] for k in range(1, budget + 1)}}
 
 
@@ -124,33 +120,45 @@ def compare(rows, method, control, budget):
         low, high = cost_range(row, budget)
         other_low, other_high = cost_range(right[key], budget)
         bounds.append((key[0], low - other_high, high - other_low))
-    return dict(
-        delta_low=balanced((w, lo) for w, lo, _ in bounds),
-        delta_high=balanced((w, hi) for w, _, hi in bounds),
-        complete_pairs=len(complete), complete_delta=balanced(complete),
-        method=method, control=control, planned=len(left), paired=len(deltas),
-        tasks=len({w for w, _ in deltas}),
-        first_try_pairs=len(first_try), first_try_delta=balanced(first_try),
-        token_pairs=len(tokens), stop_token_delta=balanced(tokens),
-        cost_delta=balanced(deltas), hit_delta=balanced(hits),
-        wins=sum(x < 0 for _, x in deltas), ties=sum(x == 0 for _, x in deltas),
-        losses=sum(x > 0 for _, x in deltas),
-    )
+    return {
+        "delta_low": balanced((w, lo) for w, lo, _ in bounds),
+        "delta_high": balanced((w, hi) for w, _, hi in bounds),
+        "complete_pairs": len(complete),
+        "complete_delta": balanced(complete),
+        "method": method,
+        "control": control,
+        "planned": len(left),
+        "paired": len(deltas),
+        "tasks": len({w for w, _ in deltas}),
+        "first_try_pairs": len(first_try),
+        "first_try_delta": balanced(first_try),
+        "token_pairs": len(tokens),
+        "stop_token_delta": balanced(tokens),
+        "cost_delta": balanced(deltas),
+        "hit_delta": balanced(hits),
+        "wins": sum(x < 0 for _, x in deltas),
+        "ties": sum(x == 0 for _, x in deltas),
+        "losses": sum(x > 0 for _, x in deltas),
+    }
 
 
-def write_csv(path, rows):
+def write_csv(service, path, rows):
+    rows = [{"service": service} | row for row in rows]
     with path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
 
-def export_evidence(folder, sources, profiles, tables, heldout, items, paths):
+def export_evidence(service, folder, sources, profiles, tables, heldout, items, paths):
     """Export the numeric grid and actual trials, without host, snapshot or request metadata."""
     winners = {min(table, key=lambda i: (rank(table[i].metrics), i)) for table in sources.values()}
     grid, windows = [], []
     for role, group in (
-        ("source", sources), ("profile", profiles), ("target", tables), ("validation", heldout)
+        ("source", sources),
+        ("profile", profiles),
+        ("target", tables),
+        ("validation", heldout),
     ):
         for task, table in group.items():
             if role == "profile" and task not in tables:
@@ -160,21 +168,49 @@ def export_evidence(folder, sources, profiles, tables, heldout, items, paths):
                     dict(role=role, task=task, config=i, block=s.trial.block, **s.trial.metrics)
                     for s in row.samples
                 )
-                grid.append(dict(
-                    role=role, task=task, **features(table), config=i,
-                    period_ms=GRID[i][0], weight=GRID[i][1], ever_won=int(i in winners),
-                    feasible=int(rank(row.metrics)[0] == 0),
-                    **{key: row.metrics[key] for key in METRICS},
-                ))
-    write_csv(folder / "grid.csv", grid)
-    write_csv(folder / "windows.csv", windows)
+                grid.append(
+                    dict(
+                        role=role,
+                        task=task,
+                        **features(table),
+                        config=i,
+                        period_ms=GRID[i][0],
+                        weight=GRID[i][1],
+                        ever_won=int(i in winners),
+                        feasible=int(rank(row.metrics)[0] == 0),
+                        **{key: row.metrics[key] for key in METRICS},
+                    )
+                )
+    write_csv(service, folder / "grid.csv", grid)
+    write_csv(service, folder / "windows.csv", windows)
     history = [
-        dict(task=item["task"], seed=item["seed"], mode=item["mode"],
-             source=row["source"], config=row["config"], winner=int(row["winner"]),
-             hidden=int(row["hidden"]))
-        for item in items for row in item["evidence"]
+        {
+            "task": item["task"],
+            "seed": item["seed"],
+            "mode": item["mode"],
+            "source": row["source"],
+            "config": row["config"],
+            "winner": int(row["winner"]),
+            "hidden": int(row["hidden"]),
+        }
+        for item in items
+        for row in item["evidence"]
     ]
-    write_csv(folder / "history.csv", history)
+    write_csv(service, folder / "history.csv", history)
+    menus = {}
+    for item in items:
+        key = item["task"], item["seed"]
+        if menus.setdefault(key, item["menu"]) != item["menu"]:
+            raise ValueError("unmatched menu within a comparison")
+    write_csv(
+        service,
+        folder / "menus.csv",
+        [
+            {"task": w, "seed": seed, "letter": label, "config": i}
+            for (w, seed), menu in menus.items()
+            for label, i in menu.items()
+        ],
+    )
     steps = []
     for path in paths:
         table = tables[path["task"]]
@@ -184,13 +220,24 @@ def export_evidence(folder, sources, profiles, tables, heldout, items, paths):
             deficit, ms = rank(metrics)
             if not deficit:
                 best = min(best, ms) if best is not None else ms
-            steps.append(dict(
-                task=path["task"], seed=path["seed"], mode=path["mode"], step=k,
-                config=i, period_ms=GRID[i][0], weight=GRID[i][1], ever_won=int(i in winners),
-                p99_ms=ms, ontime_pct=metrics["ontime_pct"], batch_p05=metrics["batch_p05"],
-                feasible=int(not deficit), best_feasible_ms=best,
-            ))
-    write_csv(folder / "steps.csv", steps)
+            steps.append(
+                {
+                    "task": path["task"],
+                    "seed": path["seed"],
+                    "mode": path["mode"],
+                    "step": k,
+                    "config": i,
+                    "period_ms": GRID[i][0],
+                    "weight": GRID[i][1],
+                    "ever_won": int(i in winners),
+                    "p99_ms": ms,
+                    "ontime_pct": metrics["ontime_pct"],
+                    "batch_p05": metrics["batch_p05"],
+                    "feasible": int(not deficit),
+                    "best_feasible_ms": best,
+                }
+            )
+    write_csv(service, folder / "steps.csv", steps)
 
 
 def search_usage(path, result, budget):
@@ -207,24 +254,64 @@ def search_usage(path, result, budget):
     return {"first_try_cost": first_cost, "stop_tokens": stop}
 
 
-def report(root, tables, paths, budget, tolerance):
+def shared_candidates(items):
+    """Identify the nonwinner from displayed evidence alone, including for Winner comparisons."""
+    candidates = {}
+    for arm in items:
+        if arm["mode"] not in ("shift", "masked"):
+            continue
+        task = arm["task"]
+        extra = {r["config"] for r in arm["evidence"] if not r["winner"]}
+        if len(extra) != 1 or candidates.setdefault(task, extra) != extra:
+            raise ValueError("expected one shared nonwinner per target")
+    return {task: next(iter(extra)) for task, extra in candidates.items()}
+
+
+def candidate_stats(candidate, table, choices, result):
+    """Separate exposure at any step from exposure before the offline stop."""
+    step = good = tried = None
+    if candidate is not None:
+        deficit, latency = rank(table[candidate].metrics)
+        good = int(not deficit and latency <= result["limit_ms"])
+        if candidate in choices:
+            step = choices.index(candidate) + 1
+        if step is not None or result["cost"] is not None:
+            tried = int(step is not None and (result["first"] is None or step <= result["first"]))
+    return {
+        "candidate": candidate,
+        "candidate_good": good,
+        "candidate_first": step,
+        "candidate_by_stop": tried,
+    }
+
+
+def report(service, root, tables, paths, budget, tolerance, candidates):
     rows = []
     for path in paths:
         table = tables[path["task"]]
         result = evaluate(table, path["choices"], budget, tolerance)
-        rows.append({**path, **result, **search_usage(path, result, budget)})
+        extra = candidate_stats(candidates.get(path["task"]), table, path["choices"], result)
+        rows.append({**path, **result, **search_usage(path, result, budget), **extra})
     # Keep the expectation separate from the outcomes of actual paths.
     for task, table in tables.items():
-        rows.append({**dict.fromkeys(rows[0]), "task": task, "mode": "random",
-                     **random_search(table, budget, tolerance)})
-    write_csv(root / "paths.csv", rows)
+        rows.append(
+            {
+                **dict.fromkeys(rows[0]),
+                "task": task,
+                "mode": "random",
+                **random_search(table, budget, tolerance),
+            }
+        )
+    write_csv(service, root / "paths.csv", rows)
     modes = list(dict.fromkeys(r["mode"] for r in rows))
     summary = []
     for mode in modes:
         subset = [r for r in rows if r["mode"] == mode]
         known = [r for r in subset if r["cost"] is not None]
         stats = {
-            "mode": mode, "planned": len(subset), "known": len(known),
+            "mode": mode,
+            "planned": len(subset),
+            "known": len(known),
             "tasks": len({r["task"] for r in known}),
             "complete": sum(r["tested"] == budget for r in subset) if mode != "random" else None,
             "cost": balanced((r["task"], r["cost"]) for r in known),
@@ -240,17 +327,19 @@ def report(root, tables, paths, budget, tolerance):
             stats[key] = balanced(values)
             stats[key + "_n"] = sum(v is not None for _, v in values)
             for bound, fill in (("low", 0), ("high", 1)):
-                stats[key + "_" + bound] = balanced(
-                    (w, v if v is not None else fill) for w, v in values
-                )
+                stats[key + "_" + bound] = balanced((w, v if v is not None else fill) for w, v in values)
         summary.append(stats)
-    write_csv(root / "summary.csv", summary)
+    write_csv(service, root / "summary.csv", summary)
     contrasts = [
-        ("shift", "masked"), ("shift", "winner"), ("masked", "winner"),
-        ("shift", "top2"), ("shift", "full"),
-        ("top2", "winner"), ("top2", "full"),
+        ("shift", "masked"),
+        ("shift", "winner"),
+        ("masked", "winner"),
+        ("shift", "top2"),
+        ("shift", "full"),
+        ("top2", "winner"),
+        ("top2", "full"),
     ]
     paired = [compare(rows, a, b, budget) for a, b in contrasts if a in modes and b in modes]
     if paired:
-        write_csv(root / "paired.csv", paired)
+        write_csv(service, root / "paired.csv", paired)
     return summary

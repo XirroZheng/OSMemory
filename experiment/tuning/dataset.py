@@ -6,8 +6,19 @@ import json
 from memory import MemoryReader
 from retrieval.tuning import aggregate
 
+from .measure import (
+    BLOCKS,
+    GRID,
+    METRICS,
+    OBJECTIVE,
+    REF,
+    TEST,
+    TRAIN,
+    config_id,
+    jobs,
+    trial_digest,
+)
 from .services import SERVICES
-from .measure import BLOCKS, GRID, METRICS, OBJECTIVE, REF, TEST, TRAIN, config_id, jobs, trial_digest
 
 
 def digest(obj):
@@ -41,23 +52,44 @@ def load(data):
     service = profile["service"]
     if service not in SERVICES:
         raise ValueError("unknown service")
-    for key in ("service", "version", "cap", "seconds", "warm", "boot", "kernel", "python",
-                "git", "status", "sha256"):
+    for key in (
+        "service",
+        "version",
+        "cap",
+        "seconds",
+        "warm",
+        "boot",
+        "kernel",
+        "python",
+        "git",
+        "status",
+        "sha256",
+    ):
         if any(m[key] != profile[key] for m in env.values()):
             raise ValueError(f"measurement stages disagree on {key}")
     if len({m["seed"] for m in env.values()}) != len(env):
         raise ValueError("use independent seeds")
     tables = {}
+    seen = set()
     for stage, manifest in env.items():
         workloads = TRAIN if stage == "sources" else TEST
         tables[stage], actual = read_stage(data / stage, workloads, stage, service)
         if stage != manifest["stage"] or actual != manifest["trials"]:
             raise ValueError(f"changed {stage} data")
-        specs = {w: {"service": service, "rate": rate, "burst": burst}
-                 for _, w, rate, burst, _ in jobs(stage, profile["cap"], manifest["seed"])}
+        identities = {
+            ident
+            for table in tables[stage].values()
+            for row in table.values()
+            for sample in row.samples
+            for ident in (sample.trial.trial_id, sample.before, sample.after)
+        }
+        if seen.intersection(identities):
+            raise ValueError(f"{stage} reuses trials or snapshots from another stage")
+        seen.update(identities)
+        specs = {
+            w: {"service": service, "rate": rate, "burst": burst}
+            for _, w, rate, burst, _ in jobs(stage, profile["cap"], manifest["seed"])
+        }
         if any(features(tables[stage][w]) != specs[w] for w in workloads):
             raise ValueError(f"mismatched {stage} workload")
-    for w in TEST:
-        if env["matrix"]["trials"][w] == env["validation"]["trials"][w]:
-            raise ValueError("validation reuses primary measurements")
     return tables["sources"], tables["profile"], tables["matrix"], tables["validation"], digest(env)
