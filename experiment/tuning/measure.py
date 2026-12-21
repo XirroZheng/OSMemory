@@ -2,7 +2,6 @@
 
 import argparse
 import hashlib
-import itertools
 import json
 import os
 import platform
@@ -13,7 +12,6 @@ import tempfile
 import time
 import uuid
 from contextlib import ExitStack
-from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
@@ -22,24 +20,18 @@ from memory.store import sync
 from memory.trials import ArchivedTrial, Trial, record_trial
 
 from . import services
+from .protocol import (
+    BLOCKS,
+    GRID,
+    METRICS,
+    OBJECTIVE,
+    block_seeds,
+    config_id,
+    jobs,
+    trial_digest,
+)
 
-GRID = list(itertools.product([10, 50, 100], [50, 100, 200, 400]))
-REF = 5
-TRAIN = ("R1", "R2", "R3", "R4")
-TEST = ("R15", "R16")
-BLOCKS = {"sources": (1, 2, 3), "profile": (0,), "matrix": (1, 2, 3, 4, 5), "validation": (1, 2, 3, 4, 5)}
 FIELDS = ["linux.cgroup.cpu." + x for x in ("max", "weight", "stat", "pressure")]
-
-
-OBJECTIVE = "min-p99-ms.ontime100ms-ge99.batch-p05-ge3500"
-METRICS = ("p99_ms", "ontime_pct", "batch_p05", "throttled_pct", "pressure_pct")
-
-
-def config_id(settings):
-    quota, period = map(int, settings["cpu.max"].split())
-    if period % 1000 or quota * 5 != period * 3:
-        raise ValueError("unexpected foreground quota")
-    return GRID.index((period // 1000, int(settings["cpu.weight"])))
 
 
 def check_settings(ctx, readback):
@@ -89,9 +81,7 @@ def command(*args):
 
 
 def cpu_groups():
-    path = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().split("::")[
-        1
-    ].strip().lstrip("/")
+    path = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().split("::")[1].strip().lstrip("/")
     if not path.name.endswith(".service") or (path / "cgroup.procs").read_text().split() != [
         str(os.getpid())
     ]:
@@ -108,34 +98,6 @@ def cpu_groups():
 def attach(group):
     os.sched_setaffinity(0, {1})
     (group / "cgroup.procs").write_text(str(os.getpid()))
-
-
-def jobs(mode, cap, seed):
-    if mode == "ladder":
-        for rate in range(10000, 540001, 10000):
-            yield 0, "C", rate, 0, REF
-        return
-    # Sources and targets are collected separately. A test workload never joins the archive of sources.
-    if mode == "sources":
-        workloads = [(w, cap * (50, 80)[i // 2] // 100, i % 2) for i, w in enumerate(TRAIN)]
-    else:
-        workloads = [(w, cap * permille // 1000, 1) for w, permille in zip(TEST, (625, 725), strict=True)]
-    if mode == "profile":
-        for workload in workloads:
-            yield 0, *workload, REF
-        return
-    for b in BLOCKS[mode]:
-        block = [(*w, i) for w in workloads for i in range(len(GRID))]
-        random.Random(seed + b).shuffle(block)
-        for item in block:
-            yield b, *item
-
-
-def trial_digest(samples):
-    """Bind one workload's results and endpoint IDs, independent of read order."""
-    rows = sorted(samples, key=lambda s: s.trial.trial_id)
-    payload = json.dumps([asdict(s) for s in rows], sort_keys=True, allow_nan=False)
-    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def counters(ctx, group):
@@ -178,7 +140,14 @@ def run(args):
         return readback
 
     root = Path(collection.__file__).resolve().parents[1]
-    files = [Path(__file__), Path(services.__file__), Path(__file__).with_name("load.c"), args.load, args.binary]
+    files = [
+        Path(__file__),
+        Path(__file__).with_name("protocol.py"),
+        Path(services.__file__),
+        Path(__file__).with_name("load.c"),
+        args.load,
+        args.binary,
+    ]
     env = {
         "stage": args.mode,
         "cap": args.cap,
@@ -234,7 +203,7 @@ def run(args):
         worker = spawn(bg, args.load, "background", counter)
         results = stack.enter_context((out / "rows.jsonl").open("x"))
         for b, name, rate, burst, i in jobs(args.mode, args.cap, args.seed):
-            seed = args.seed + 137 * b
+            _, seed = block_seeds(args.seed, b)
             readback = configure(i)
 
             cmd = (args.load, args.service, sock, counter, str(rate), str(burst), str(seed))
@@ -248,11 +217,7 @@ def run(args):
             stolen = steal() - before
             post = capture()
             check_settings(post, readback)
-            if (
-                worker.poll() is not None
-                or server.poll() is not None
-                or pre["observer"] != post["observer"]
-            ):
+            if worker.poll() is not None or server.poll() is not None or pre["observer"] != post["observer"]:
                 raise RuntimeError("instance changed")
             row = dict(
                 trial=uuid.uuid4().hex,
@@ -272,9 +237,7 @@ def run(args):
                 row[g.name] = {k: v - old[k] for k, v in new.items()}
             row["endpoints"] = [pre["finished_at"], post["started_at"]]
             trial = trial_result(row)
-            row["snapshots"] = record_trial(
-                pre, post, trial, root=out / "memory", experiment=args.service
-            )
+            row["snapshots"] = record_trial(pre, post, trial, root=out / "memory", experiment=args.service)
             samples.setdefault(name, []).append(ArchivedTrial(trial, *row["snapshots"]))
             print(json.dumps(row), file=results, flush=True)
             print(
@@ -288,9 +251,7 @@ def run(args):
                 row["foreground"]["nr_throttled"],
                 flush=True,
             )
-            if args.mode == "ladder" and (
-                y["late"] > 0.01 * y["n"] or y["elapsed_s"] > args.seconds + 0.1
-            ):
+            if args.mode == "ladder" and (y["late"] > 0.01 * y["n"] or y["elapsed_s"] > args.seconds + 0.1):
                 break
     sync(out / "memory")
     env["trials"] = {w: trial_digest(group) for w, group in samples.items()}

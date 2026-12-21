@@ -1,14 +1,13 @@
 """Read Linux tables once per round, or request a batch from a local library."""
-from collections import defaultdict
-from pathlib import Path
 import json
 import os
 import re
 import subprocess
+from collections import defaultdict
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..targets import fd_mount_id, mount_path
-
 
 RUNTIME = Path(__file__).resolve().parent / "_runtime"
 TABLES = {"meminfo": "/proc/meminfo", "vmstat": "/proc/vmstat",
@@ -49,7 +48,7 @@ def run(binary, args):
                    PCP_PMDAS_DIR=".", PCP_VAR_DIR=".", PCP_SYSCONF_DIR=".", PCP_TMP_DIR=".")
     try:
         process = subprocess.run([f"./{binary}", *args], cwd=RUNTIME, env=env,
-                                 capture_output=True, timeout=30)
+                                 check=False, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired as exc:
         raise OSError(f"{binary} timed out") from exc
     if process.returncode:

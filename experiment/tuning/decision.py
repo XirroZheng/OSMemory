@@ -8,12 +8,13 @@ from pathlib import Path
 
 from client.chat import ChatCompletions
 
-from .dataset import digest, features, load
-from .measure import GRID
+from .dataset import features, load
+from .protocol import DEFAULT_MODES, GRID, MODES, digest
 from .scoring import baselines, export_evidence, report, shared_candidates, threshold
-from .search import DEFAULT_MODES, MODES, ask, decode, next_prompt, plan
+from .search import ask, decode, next_prompt, plan
 
 MAX_ATTEMPTS = 2
+RETRY_POLICY = {"max_retries": MAX_ATTEMPTS - 1, "retry_on": "any_failed_decision"}
 
 
 def plans(service, sources, profiles, tasks, modes, seeds):
@@ -36,7 +37,7 @@ def freeze(folder, dataset, items, budget, request):
             json.dump(header, f, sort_keys=True, allow_nan=False)
     saved = json.loads(path.read_text())
     if request is None:
-        header["transport"] = saved["transport"]
+        header["transport"] = {**saved["transport"], **RETRY_POLICY}
     if saved != header:
         raise ValueError("data, schedule or model changed; use a new round")
     return saved["transport"]
@@ -119,6 +120,7 @@ def main():
     parser.add_argument("action", choices=("inspect", "infer", "score"))
     parser.add_argument("data", type=Path)
     parser.add_argument("--round", default="study")
+    parser.add_argument("--output", type=Path, help="new score directory (default: <round>-scores)")
     parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23, 37])
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--modes", choices=MODES, nargs="+", default=list(DEFAULT_MODES))
@@ -129,6 +131,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=90)
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
+    if args.output is not None and args.action != "score":
+        parser.error("--output is only for score")
     if not args.round or Path(args.round).name != args.round or args.round == "..":
         parser.error("expected one round directory name")
     service, sources, profiles, targets, validation, dataset = load(args.data)
@@ -166,8 +170,7 @@ def main():
             "reasoning_effort": client.reasoning_effort,
             "timeout": args.timeout,
             "workers": args.workers,
-            "max_retries": MAX_ATTEMPTS - 1,
-            "retry_on": "any_failed_decision",
+            **RETRY_POLICY,
         }
     request = freeze(folder, dataset, items, args.budget, request)
     paths = run(folder, items, tables, args.budget, request, client=client, workers=args.workers)
@@ -181,27 +184,29 @@ def main():
                     "mode": mode,
                     "seed": None,
                     "choices": order[: args.budget],
-                    "error": None,
                     "attempts": 0,
                     "errors": [],
-                    "tokens": None,
                     "usage_n": 0,
-                    "initial_tokens": None,
-                    "first_try_steps": None,
-                    "through_step": None,
                 }
             )
-    export_evidence(service, folder, sources, profiles, tables, heldout, items, paths)
+    output = (args.output or folder.with_name(f"{args.round}-scores")).resolve()
+    if output.is_relative_to(folder.resolve()):
+        parser.error("keep score output outside the frozen round")
+    try:
+        output.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        parser.error("score directory already exists; choose a new --output")
+    export_evidence(service, output, sources, profiles, tables, heldout, items, paths)
     # Replay the same decisions against a second grid. Its measurements never feed back.
     for stage, grid in (("matrix", tables), ("validation", heldout)):
         if not grid:
             continue
         cohort = [p for p in paths if p["task"] in grid]
         for tolerance in (0.05, 0.10):
-            root = folder / stage / f"within-{round(tolerance * 100)}pct"
-            root.mkdir(parents=True, exist_ok=True)
+            root = output / stage / f"within-{round(tolerance * 100)}pct"
+            root.mkdir(parents=True)
             print(stage, tolerance)
-            for row in report(service, root, grid, cohort, args.budget, tolerance, candidates):
+            for row in report(service, root, grid, cohort, args.budget, tolerance, candidates, args.modes):
                 print(row)
 
 

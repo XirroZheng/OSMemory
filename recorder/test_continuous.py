@@ -1,16 +1,16 @@
+import shutil
 from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
-import shutil
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 from collection import Options
-from recorder import cli, continuous, schedule
 from memory import store as memory
 from memory.retention import delete_experiment
+from recorder import cli, continuous, schedule
 from snapshot import store as snapshots
 
 
@@ -84,6 +84,7 @@ prefixes = ["os.meminfo.MemFree"]
         first, second, third, fourth = [snapshots.load_context(sid, store=self.args.store)[0] for sid in ids]
         self.assertEqual(first["collection"]["omitted_low_space"], {"slow":1,"fast":1})
         self.assertEqual(third["collection"]["previous_snapshot"]["snapshot_id"], second["snapshot_id"])
+        self.assertNotIn("previous_snapshot", fourth["collection"])
         copy = shutil.copytree(self.args.store, self.root / "standalone")
         self.assertEqual(snapshots.load_context(ids[1], store=copy)[0], second)
         self.assertEqual(memory.rebuild(self.args.store)["inserted"],4)

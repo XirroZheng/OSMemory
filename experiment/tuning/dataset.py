@@ -1,12 +1,11 @@
 """Validate source and target grids for a single service before replay."""
 
-import hashlib
 import json
 
 from memory import MemoryReader
 from retrieval.tuning import aggregate
 
-from .measure import (
+from .protocol import (
     BLOCKS,
     GRID,
     METRICS,
@@ -14,15 +13,13 @@ from .measure import (
     REF,
     TEST,
     TRAIN,
+    block_seeds,
     config_id,
+    digest,
     jobs,
     trial_digest,
 )
 from .services import SERVICES
-
-
-def digest(obj):
-    return hashlib.sha256(json.dumps(obj, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def read_stage(folder, workloads, stage, service, blocks):
@@ -87,7 +84,17 @@ def collection(data):
     if len({m["seed"] for m in env.values()}) != len(env):
         raise ValueError("use independent seeds")
     stages = []
+    orders, requests = set(), set()
     for stage, manifest in env.items():
+        for block in BLOCKS[stage]:
+            order, request = block_seeds(manifest["seed"], block)
+            # Python seeds the shuffle with an absolute integer. The driver uses unsigned int.
+            order, request = abs(order), request % (1 << 32)
+            if request in requests or (stage != "profile" and order in orders):
+                raise ValueError("use independent shuffle and request seeds across blocks")
+            requests.add(request)
+            if stage != "profile":
+                orders.add(order)
         workloads = TRAIN if stage == "sources" else TEST
         if manifest["stage"] != stage or set(manifest["trials"]) != set(workloads):
             raise ValueError(f"changed {stage} data")
@@ -123,7 +130,9 @@ def load(data):
         stage, pinned = entry["stage"], entry["trials"]
         if stage not in tables or not pinned or tables[stage].keys() & pinned.keys():
             raise ValueError("invalid or duplicate stage workload")
-        if stage == "profile" and tuple(entry["blocks"]) != (0,):
+        if stage == "sources" and len(entry["blocks"]) != len(BLOCKS["sources"]):
+            raise ValueError("prompt requires three source measurements per configuration")
+        if stage == "profile" and tuple(entry["blocks"]) != BLOCKS["profile"]:
             raise ValueError("expected one profile measurement")
         group, actual = read_stage(data / entry["path"], list(pinned), stage, service, entry["blocks"])
         if actual != pinned:
@@ -147,6 +156,8 @@ def load(data):
 
     source_loads = {traffic(t) for t in sources.values()}
     for w, profile in profiles.items():
+        if "/" in w:
+            raise ValueError("task IDs must be safe log file names")
         if traffic(profile) in source_loads or any(
             traffic(group[w]) != traffic(profile) for group in (targets, validation) if w in group
         ):

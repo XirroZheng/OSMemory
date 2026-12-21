@@ -10,11 +10,7 @@ from interface.tuning import render_history
 from retrieval.tuning import select, select_shift
 
 from .dataset import features
-from .measure import GRID, REF
-from .scoring import CANDIDATE_MODES, rank
-
-DEFAULT_MODES = (*CANDIDATE_MODES, "winner")
-MODES = (*DEFAULT_MODES, "top2", "full")
+from .protocol import CANDIDATE_MODES, GRID, MODES, REF, rank
 
 
 def values(m, reference=None):

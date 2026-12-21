@@ -1,15 +1,16 @@
 """Bind Linux interfaces from directory entries, table headers and kernel queries."""
-from dataclasses import dataclass, field
+import dataclasses
 import errno
-from pathlib import Path
 import json
 import os
 import stat
 import subprocess
+from pathlib import Path
 
 import model
-from . import local, aliases
+
 from .. import cgroups, targets
+from . import aliases, local
 
 SYSCTL = Path("/proc/sys")
 KSM = Path("/sys/kernel/mm/ksm")
@@ -92,11 +93,11 @@ def direct(root, name, recursive, directories):
     return None
 
 
-@dataclass
+@dataclasses.dataclass
 class FileMap:
     identity: tuple
-    directories: dict = field(default_factory=dict)
-    entries: dict = field(default_factory=dict)
+    directories: dict = dataclasses.field(default_factory=dict)
+    entries: dict = dataclasses.field(default_factory=dict)
 
     def current(self, identity):
         if identity != self.identity:
@@ -177,7 +178,7 @@ def ring_fields(name):
     if name.startswith("-"):
         raise ValueError("invalid interface name")
     try:
-        proc = subprocess.run(["ethtool", "--json", "-g", name], capture_output=True,
+        proc = subprocess.run(["ethtool", "--json", "-g", name], check=False, capture_output=True,
                               text=True, timeout=3, env={**os.environ, "LC_ALL": "C"})
     except subprocess.TimeoutExpired as exc:
         raise OSError("ethtool query timed out") from exc
@@ -309,7 +310,7 @@ def tables(r):
         # A missing column still belongs to the table's target scope.
         r.bind_requests(prefix, instance)
         try:
-            raw, when = r.once(path, lambda: text(path))
+            raw, when = r.once(path, lambda p=path: text(p))
             values = list(proc_fields(group, raw))
         except (OSError, ValueError) as exc:
             if group.startswith("pressure."):

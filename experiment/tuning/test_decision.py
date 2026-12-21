@@ -16,18 +16,18 @@ from retrieval.tuning import Evidence
 from . import decision
 from .dataset import load
 from .decision import freeze, plans, trajectory
-from .measure import (
+from .measure import FIELDS, check_settings, trial_result
+from .protocol import (
     BLOCKS,
-    FIELDS,
+    DEFAULT_MODES,
     GRID,
     METRICS,
+    MODES,
     REF,
     TEST,
     TRAIN,
-    check_settings,
     jobs,
     trial_digest,
-    trial_result,
 )
 from .scoring import (
     baselines,
@@ -38,7 +38,7 @@ from .scoring import (
     report,
     search_usage,
 )
-from .search import DEFAULT_MODES, MODES, decode, next_prompt, plan
+from .search import decode, next_prompt, plan
 
 
 def row(task, i, b):
@@ -114,7 +114,7 @@ class BlindTest(TestCase):
                 "stage": stage,
                 "service": "redis",
                 "version": "test",
-                "seed": list(BLOCKS).index(stage),
+                "seed": 10000 * (1 + list(BLOCKS).index(stage)),
                 "cap": 240000,
                 "warm": 1,
                 "seconds": 4,
@@ -153,7 +153,7 @@ class BlindTest(TestCase):
             self.data
         )
         self.item = plan(self.service, "R15", 11, "full", self.sources, self.profiles["R15"])
-        self.request = {"expected_model": "version", "timeout": 4, "stream": True}
+        self.request = {"expected_model": "version", "timeout": 4, "stream": True, **decision.RETRY_POLICY}
 
     def test_cross_service_data_is_rejected(self):
         file = self.data / "sources" / "environment.json"
@@ -178,6 +178,13 @@ class BlindTest(TestCase):
         file.write_text(json.dumps(manifest))
         with self.assertRaisesRegex(ValueError, "reuses"):
             load(self.data)
+
+    def test_archive_source_count_matches_prompt(self):
+        archive = self.data / "archives.json"
+        entry = {"stage": "sources", "blocks": [1], "path": "sources", "trials": {"R1": "x"}}
+        archive.write_text(json.dumps({"service": "redis", "stages": [entry]}))
+        with self.assertRaisesRegex(ValueError, "three source"):
+            load(archive)
 
     def test_target_grid_is_sealed(self):
         args = (self.service, self.sources, self.profiles, TEST, MODES, [11, 23])
@@ -276,6 +283,7 @@ class BlindTest(TestCase):
                 samples[:] = [r for r in samples if r.trial.workload == "R16"]
             for sample in samples:
                 sample.trial.features.pop("service")
+                sample.trial.features["internal_note"] = "private"
             trials = {
                 w: trial_digest(s for s in samples if s.trial.workload == w)
                 for w in sorted({s.trial.workload for s in samples})
@@ -294,9 +302,15 @@ class BlindTest(TestCase):
             with patch("sys.argv", ["decide", "score", *args]):
                 decision.main()
         self.assertEqual(client.complete_text.call_count, 8)
+        self.assertNotIn("internal_note", (self.data / "study-scores" / "grid.csv").read_text())
         for stage, expected in (("matrix", set(TEST)), ("validation", {"R16"})):
-            with (self.data / "study" / stage / "within-5pct" / "paths.csv").open() as f:
+            root = self.data / "study-scores" / stage / "within-5pct"
+            with (root / "paths.csv").open() as f:
                 self.assertEqual({r["task"] for r in csv.DictReader(f)}, expected)
+            # Only the second task has validation. Its arms ran in rotated order.
+            with (root / "paired.csv").open() as f:
+                first = next(csv.DictReader(f))
+            self.assertEqual((first["method"], first["control"]), ("relative", "absolute"))
         stages.append(stages[0])
         archive.write_text(json.dumps({"service": "redis", "stages": stages}))
         with self.assertRaisesRegex(ValueError, "duplicate"):
@@ -338,9 +352,12 @@ class BlindTest(TestCase):
     def test_validation_cannot_reuse_primary_seed_or_replace_measurements(self):
         manifest = self.data / "validation" / "environment.json"
         saved = manifest.read_text()
-        manifest.write_text(json.dumps({**json.loads(saved), "seed": list(BLOCKS).index("matrix")}))
-        with self.assertRaisesRegex(ValueError, "independent"):
-            load(self.data)
+        primary = json.loads((self.data / "matrix" / "environment.json").read_text())["seed"]
+        # Same root, overlapping shuffle seeds, overlapping request seeds and unsigned wrap.
+        for offset in (0, 1, 137, 2**32):
+            manifest.write_text(json.dumps({**json.loads(saved), "seed": primary + offset}))
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "independent"):
+                load(self.data)
         manifest.write_text(saved)
         self.samples["validation"][0] = replace(self.samples["validation"][0], before="altered")
         with self.assertRaisesRegex(ValueError, "changed validation"):
@@ -383,6 +400,16 @@ class BlindTest(TestCase):
             args = {"dataset": self.dataset, "budget": 4, "request": self.request, "items": [self.item]}
             with self.assertRaises(ValueError):
                 freeze(folder, **{**args, key: value})
+
+    def test_score_rejects_other_retry_policies(self):
+        folder = self.data / "experiment"
+        freeze(folder, self.dataset, [self.item], 4, self.request)
+        path = folder / "plan.json"
+        saved = json.loads(path.read_text())
+        saved["transport"]["max_retries"] = 0
+        path.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            freeze(folder, self.dataset, [self.item], 4, None)
 
     def test_only_own_results_visible_and_illegal_choices_fail(self):
         table = self.targets["R15"]
@@ -475,36 +502,71 @@ class BlindTest(TestCase):
                 decision.main()
             self.assertEqual(client.complete_text.call_count, 4 * len(DEFAULT_MODES))
             profile.reset_mock()
+            logs = self.data / "study"
+            old = logs / "grid.csv"
+            old.write_text("archived")
             with patch("sys.argv", ["decide", "score", *args]):
                 decision.main()
+                with patch("sys.stderr", new=StringIO()), self.assertRaises(SystemExit):
+                    decision.main()
+            with (
+                patch("sys.argv", ["decide", "score", *args, "--output", str(logs / "nested")]),
+                patch("sys.stderr", new=StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                decision.main()
+            self.assertFalse((logs / "nested").exists())
+            with patch("sys.argv", ["decide", "score", *args, "--output", str(self.data / "check")]):
+                decision.main()
+            self.assertEqual(old.read_text(), "archived")
+            self.assertEqual(
+                (self.data / "study-scores/grid.csv").read_bytes(),
+                (self.data / "check/grid.csv").read_bytes(),
+            )
             profile.assert_not_called()
-        with (self.data / "study" / "grid.csv").open() as f:
+        with (self.data / "study-scores" / "grid.csv").open() as f:
             grid = list(csv.DictReader(f))
         self.assertEqual(len(grid), 48 + 1 + 12 + 12)
-        with (self.data / "study" / "windows.csv").open() as f:
+        self.assertEqual(
+            set(grid[0]),
+            {
+                "service",
+                "role",
+                "task",
+                "rate",
+                "burst",
+                "config",
+                "period_ms",
+                "weight",
+                "ever_won",
+                "feasible",
+                *METRICS,
+            },
+        )
+        with (self.data / "study-scores" / "windows.csv").open() as f:
             self.assertEqual(len(list(csv.DictReader(f))), 48 * 3 + 1 + 24 * 5)
         self.assertEqual({r["service"] for r in grid}, {"redis"})
         self.assertEqual({r["task"] for r in grid}, set(TRAIN) | {"R15"})
         self.assertNotIn("private-", str(grid))
-        with (self.data / "study" / "history.csv").open() as f:
+        with (self.data / "study-scores" / "history.csv").open() as f:
             history = list(csv.DictReader(f))
         self.assertEqual(len(history), 4 + 3 * 8)
         self.assertEqual(sum(int(r["hidden"]) for r in history), 4)
         self.assertEqual({r["source"] for r in history}, set(TRAIN))
         self.assertNotIn("private-", str(history))
-        with (self.data / "study" / "steps.csv").open() as f:
+        with (self.data / "study-scores" / "steps.csv").open() as f:
             steps = list(csv.DictReader(f))
         self.assertEqual(len(steps), (len(DEFAULT_MODES) + 2) * 5)
         self.assertTrue(all(int(r["config"]) == REF for r in steps if r["step"] == "0"))
-        result = self.data / "study" / "matrix" / "within-5pct"
-        replica = self.data / "study" / "validation" / "within-5pct"
+        result = self.data / "study-scores" / "matrix" / "within-5pct"
+        replica = self.data / "study-scores" / "validation" / "within-5pct"
         with (result / "paths.csv").open() as f, (replica / "paths.csv").open() as g:
             a, b = list(csv.DictReader(f)), list(csv.DictReader(g))
         self.assertEqual(len(a), len(DEFAULT_MODES) + 3)
         self.assertEqual(len({r["candidate"] for r in a if r["seed"]}), 1)
         self.assertTrue(a[0]["candidate"])
         self.assertEqual({r["service"] for r in a + b}, {"redis"})
-        with (self.data / "study" / "menus.csv").open() as f:
+        with (self.data / "study-scores" / "menus.csv").open() as f:
             self.assertEqual(len(list(csv.DictReader(f))), len(GRID))
         self.assertEqual([r["choices"] for r in a], [r["choices"] for r in b])
         self.assertNotEqual(a[0]["limit_ms"], b[0]["limit_ms"])
@@ -534,6 +596,13 @@ class ScoringTests(TestCase):
             x.metrics["ontime_pct"] = 98
         with self.assertRaisesRegex(ValueError, "no feasible"):
             evaluate(self.table, [], 3, 0.05)
+
+    def test_stop_trials_exclude_later_choices_and_miss_penalty(self):
+        for choices, expected in (([0, 2, 3], 1), ([2, 3, 4], 3), ([2], None), ([2, 0], 2)):
+            with self.subTest(choices=choices):
+                self.assertEqual(evaluate(self.table, choices, 3, 0.05)["stop_trials"], expected)
+        self.table[REF].metrics["p99_ms"] = 100
+        self.assertEqual(evaluate(self.table, [0], 3, 0.05)["stop_trials"], 0)
 
     def test_candidate_seen_before_stop_after_stop_or_incomplete(self):
         for choices, first, tried in (
@@ -566,6 +635,7 @@ class ScoringTests(TestCase):
         self.assertAlmostEqual(result["hit1"], 0.4)
         self.assertAlmostEqual(result["hit2"], 0.7)
         self.assertAlmostEqual(result["cost"], 1.9)
+        self.assertAlmostEqual(result["stop_trials"], 1.6)
         self.table[REF].metrics["p99_ms"] = 100
         self.assertEqual(random_search(self.table, 2, 0.05)["cost"], 0)
         self.assertEqual(evaluate(self.table, [], 2, 0.05)["first"], 0)
@@ -576,7 +646,8 @@ class ScoringTests(TestCase):
             {"task": "t", "seed": 2, "mode": "none", "choices": [0, 1, 2]},
         ]
         with TemporaryDirectory() as tmp:
-            summary = report("redis", Path(tmp), {"t": self.table}, rows, 3, 0.05, {})[0]
+            summary = report("redis", Path(tmp), {"t": self.table}, rows, 3, 0.05, {}, ["none"])[0]
+        self.assertEqual(summary["stop_trials"], 1)
         self.assertEqual(summary["hit1"], 0.5)
         self.assertEqual(summary["hit1_n"], 2)
         self.assertEqual(summary["hit2_n"], 1)
@@ -603,11 +674,15 @@ class ScoringTests(TestCase):
                         "mode": mode,
                         "cost": cost,
                         "tested": 4 if cost else 1,
-                        "hit4": cost != 5,
+                        "hit4": cost != 5 if cost is not None else None,
+                        "stop_trials": min(cost, 4) if cost is not None else None,
                     }
                 )
         result = compare(rows, "absolute", "winner", 4)
         self.assertEqual(result["paired"], 3)
         self.assertEqual(result["cost_delta"], 1)
+        self.assertEqual(result["stop_trials_delta"], 0.5)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            compare([*rows, rows[0]], "absolute", "winner", 4)
         with self.assertRaisesRegex(ValueError, "unmatched"):
             compare(rows[:-1], "absolute", "winner", 4)

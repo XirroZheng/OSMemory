@@ -11,7 +11,7 @@ def observation_result(a, b):
         return "no_matching_observation"
     if a["status"] != "ok" or b["status"] != "ok":
         return "reading_unavailable"
-    if a["source"] != b["source"] or type(a["value"]) != type(b["value"]):
+    if a["source"] != b["source"] or type(a["value"]) is not type(b["value"]):
         return "source_changed"
     return "unchanged" if a["value"] == b["value"] else "changed"
 

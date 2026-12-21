@@ -6,15 +6,7 @@ from math import comb
 from statistics import mean
 
 from .dataset import features
-from .measure import GRID, METRICS, REF
-
-CANDIDATE_MODES = ("relative", "absolute", "masked")
-
-
-def rank(metrics):
-    ok, bg = metrics["ontime_pct"], metrics["batch_p05"]
-    deficit = max(99 - ok, 0) / 99 + max(3500 - bg, 0) / 3500
-    return deficit, metrics["p99_ms"]
+from .protocol import CANDIDATE_MODES, GRID, METRICS, REF, rank
 
 
 def baselines(sources, profile):
@@ -54,14 +46,17 @@ def evaluate(table, choices, budget, tolerance):
             best_ms = ms if best_ms is None else min(ms, best_ms)
             if ms <= limit and first is None:
                 first = step
-    complete = len(choices) == budget
+    cost = first
+    if first is None and len(choices) == budget:
+        cost = budget + 1
     return dict(
         tested=len(choices),
         violations=violations,
         best_ms=best_ms,
         limit_ms=limit,
         first=first,
-        cost=first if first is not None else budget + 1 if complete else None,
+        cost=cost,
+        stop_trials=min(cost, budget) if cost is not None else None,
         **{
             f"hit{k}": int(first <= k) if first is not None else 0 if k <= len(choices) else None
             for k in range(1, budget + 1)
@@ -75,7 +70,11 @@ def random_search(table, budget, tolerance):
     good = {i for i, x in table.items() if not rank(x.metrics)[0] and x.metrics["p99_ms"] <= limit}
     n = len(table) - 1
     prob = [1.0 if REF in good else 1 - comb(n - len(good), k) / comb(n, k) for k in range(budget + 1)]
-    return {"cost": sum(1 - p for p in prob), **{f"hit{k}": prob[k] for k in range(1, budget + 1)}}
+    return {
+        "cost": sum(1 - p for p in prob),
+        "stop_trials": sum(1 - p for p in prob[:-1]),
+        **{f"hit{k}": prob[k] for k in range(1, budget + 1)},
+    }
 
 
 def balanced(pairs):
@@ -96,7 +95,11 @@ def cost_range(row, budget):
 
 def compare(rows, method, control, budget):
     def index(mode):
-        return {(r["task"], r["seed"]): r for r in rows if r["mode"] == mode}
+        subset = [r for r in rows if r["mode"] == mode]
+        lookup = {(r["task"], r["seed"]): r for r in subset}
+        if len(lookup) != len(subset):
+            raise ValueError("duplicate trajectory within an experimental arm")
+        return lookup
 
     left, right = index(method), index(control)
     if left.keys() != right.keys():
@@ -138,6 +141,7 @@ def compare(rows, method, control, budget):
         "token_pairs": len(tokens),
         "stop_token_delta": balanced(tokens),
         "cost_delta": balanced(deltas),
+        "stop_trials_delta": balanced(differences("stop_trials")),
         "hit_delta": balanced(hits),
         "wins": sum(x < 0 for _, x in deltas),
         "ties": sum(x == 0 for _, x in deltas),
@@ -166,6 +170,7 @@ def export_evidence(service, folder, sources, profiles, tables, heldout, items, 
         for task, table in group.items():
             if role == "profile" and task not in tables:
                 continue
+            traffic = features(table)
             for i, row in sorted(table.items()):
                 windows.extend(
                     dict(role=role, task=task, config=i, block=s.trial.block, **s.trial.metrics)
@@ -175,7 +180,8 @@ def export_evidence(service, folder, sources, profiles, tables, heldout, items, 
                     dict(
                         role=role,
                         task=task,
-                        **features(table),
+                        burst=traffic["burst"],
+                        rate=traffic["rate"],
                         config=i,
                         period_ms=GRID[i][0],
                         weight=GRID[i][1],
@@ -250,10 +256,9 @@ def search_usage(path, result, budget):
         return {"first_try_cost": None, "stop_tokens": None}
     cost, hit = result["cost"], result["first"]
     first_cost = cost if first_try == budget or (hit is not None and hit <= first_try) else None
-    stop = None
-    if cost is not None:
-        end = min(cost, budget)
-        stop = path["through_step"][end - 1] if end else 0
+    end = result["stop_trials"]
+    # Zero trials cost no input tokens, an unknown stopping point stays unknown.
+    stop = path["through_step"][end - 1] if end else end
     return {"first_try_cost": first_cost, "stop_tokens": stop}
 
 
@@ -288,7 +293,7 @@ def candidate_stats(candidate, table, choices, result):
     }
 
 
-def report(service, root, tables, paths, budget, tolerance, candidates):
+def report(service, root, tables, paths, budget, tolerance, candidates, arms):
     rows = []
     for path in paths:
         table = tables[path["task"]]
@@ -318,6 +323,7 @@ def report(service, root, tables, paths, budget, tolerance, candidates):
             "tasks": len({r["task"] for r in known}),
             "complete": sum(r["tested"] == budget for r in subset) if mode != "random" else None,
             "cost": balanced((r["task"], r["cost"]) for r in known),
+            "stop_trials": balanced((r["task"], r["stop_trials"]) for r in known),
             "cost_low": balanced((r["task"], cost_range(r, budget)[0]) for r in subset),
             "cost_high": balanced((r["task"], cost_range(r, budget)[1]) for r in subset),
         }
@@ -333,7 +339,7 @@ def report(service, root, tables, paths, budget, tolerance, candidates):
                 stats[key + "_" + bound] = balanced((w, v if v is not None else fill) for w, v in values)
         summary.append(stats)
     write_csv(service, root / "summary.csv", summary)
-    arms = list(dict.fromkeys(row["mode"] for row in rows if row["seed"] is not None))
+    # Follow the protocol order even if the validation subset starts with rotated arms.
     paired = [compare(rows, a, b, budget) for a, b in combinations(arms, 2)]
     if paired:
         write_csv(service, root / "paired.csv", paired)

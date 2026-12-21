@@ -19,17 +19,18 @@ Redis 的三个目标均为已查看过的突发负载，分别是 R10、R14、R
 
 ### 从冻结档案回放
 
-给 `decision` 传入 JSON 清单文件。顶层 `service` 为服务名，`stages` 为列表。每项包含阶段名 `stage`、相对清单的测量目录 `path`、完整区块号列表 `blocks`、工作负载到 `trial_digest` 的映射 `trials`。目录中的 `memory/` 保留完整的实测记录。摘要在取子集前由原测量记录核对。来源、参照、反馈和验证阶段分别为 `sources`、`profile`、`matrix`、`validation`。每个目标都需要独立参照和反馈，验证可只覆盖部分目标。清单和正式轨迹保存在仓库外。
+给 `decision` 传入 JSON 清单文件。顶层 `service` 为服务名，`stages` 为列表。每项包含阶段名 `stage`、相对清单的测量目录 `path`、完整区块号列表 `blocks`、工作负载到 `trial_digest` 的映射 `trials`。目录中的 `memory/` 保留完整的实测记录。摘要在取子集前由原测量记录核对。来源、参照、反馈和验证阶段分别为 `sources`、`profile`、`matrix`、`validation`。每条来源配置需要三个区块，与提示一致。每个目标都需要独立参照和反馈，验证可只覆盖部分目标。清单模式核对试验、快照身份和摘要，随机种子需回到原始测量记录核对。清单和正式轨迹保存在仓库外。
 
 ~~~bash
 D="$HOME/osm-v2.6"
 PYTHON="$PWD/.venv/bin/python"
 "$PYTHON" -B -m experiment.tuning.decision inspect "$D/archives.json"
-"$PYTHON" -B -m experiment.tuning.decision infer "$D/archives.json" --expected-model deepseek-v4.1-flash --effort low --stream --workers 4 --timeout 90
 "$PYTHON" -B -m experiment.tuning.decision score "$D/archives.json"
 ~~~
 
-仅 `infer` 调用模型。默认参数为所有清单目标、四种历史、三个种子、四步预算。只有主测网格 A 反馈给模型。R10 和 R14 各用三个区块，R16 用五个区块。仅 R16 有独立 B 批，用来给原路径重新评分。历史归档和旧版报告请使用各自记录的提交复核。
+上面两步复核已有日志，无需联网。`inspect` 查看安排，`score` 校验完整反馈链，默认另建同级目录 `study-scores/`。再次复核用 `--output 新目录`，已有目录和轮次内部路径会被拒绝。只有 `infer` 会调用模型并可能计费。
+
+默认参数为所有清单目标、四种历史、三个种子、四步预算。只有主测网格 A 反馈给模型。R10 和 R14 各用三个区块，R16 用五个区块。仅 R16 有独立 B 批，用来给原路径重新评分。历史归档和旧版报告请使用各自记录的提交复核。
 
 ## 负载构造
 
@@ -53,7 +54,7 @@ PYTHON="$PWD/.venv/bin/python"
 
 首次达标轮次越低越好。按网格中位数判断参照是否已达标，达标记 0。四轮全未中记 5 分，实际只试了四次。失败前已命中仍能确定成本，未中且提前中断则记未知，前 k 次均未中时成本可能在 k+1 到 5 之间。评分另列上下界。每组决策均继续到预算耗尽或协议终止，在线时无法用未知的最优值确定停止位置。
 
-在同一应用、目标和排列内先作差，再在目标内平均，最后对目标等权。配对分差为前者减后者，正值说明前者得分更差。先检查两批达标集合及候选是否有用，再区分平均成本变化与是否更少尝试有用候选。无模型基线为同模式最近来源排名、四来源平均名次、无放回随机选择的精确期望。
+配对方向按 `--modes` 的声明顺序固定，执行轮转及 B 批覆盖范围不改变方向。在同一应用、目标和排列内先作差，再在目标内平均，最后对目标等权。配对分差为前者减后者，正值说明前者得分更差。先检查两批达标集合及候选是否有用，再区分平均成本变化与是否更少尝试有用候选。无模型基线为同模式最近来源排名、四来源平均名次、无放回随机选择的精确期望。
 
 ## 采集并回放一套新数据
 
@@ -84,7 +85,7 @@ measure_stage matrix --cap "$CAP" --seed 82633
 measure_stage validation --cap "$CAP" --seed 95003
 ~~~
 
-每个应用的四个正式阶段必须使用同一服务、版本、机器启动、采集代码、标尺和窗口，不同随机种子。下方只有 infer 发起模型请求，先确定默认客户端和 EXPECTED_MODEL。三个命令使用相同的轮次、任务、种子、组别与预算。
+每个应用的四个正式阶段必须使用同一服务、版本、机器启动、采集代码、标尺和窗口，不同随机种子。完整采集目录还会检查各区块实际使用的洗牌种子和请求种子有无重叠。下方只有 infer 发起模型请求，先确定默认客户端和 EXPECTED_MODEL。三个命令使用相同的轮次、任务、种子、组别与预算。
 
 ~~~bash
 "$PYTHON" -B -m experiment.tuning.decision inspect "$D"
@@ -97,7 +98,10 @@ measure_stage validation --cap "$CAP" --seed 95003
 
 ## 输出
 
-- `study/grid.csv`、`windows.csv` 保存网格中位数和逐块观测。菜单和历史顺序分别在 `menus.csv`、`history.csv`，后者包含遮蔽标记。`steps.csv` 只记录 A 的实际选择顺序与网格值。
-- `study/{matrix,validation}/within-{5,10}pct/` 内有 `paths.csv`、`summary.csv`、`paired.csv`。逐条记录候选编号、该批是否达标、首次被试轮次、截至首次命中或预算用尽是否尝试该候选。提前中断且尚未尝试、尚未达标时后一项留空。
+`study/` 保存冻结计划和请求日志。以下文件相对评分输出目录，默认是 `study-scores/`。
+
+- `grid.csv`、`windows.csv` 保存网格中位数和逐块观测。菜单和历史顺序分别在 `menus.csv`、`history.csv`，后者包含遮蔽标记。`steps.csv` 只记录 A 的实际选择顺序与网格值。
+- `{matrix,validation}/within-{5,10}pct/` 内有 `paths.csv`、`summary.csv`、`paired.csv`。逐条记录候选编号、该批是否达标、首次被试轮次、截至首次命中或预算用尽是否尝试该候选。提前中断且尚未尝试、尚未达标时后一项留空。
+- `tested` 是轨迹中全部有效选择数，含命中后的继续探索。`stop_trials` 只数到首次命中或预算用尽。`cost` 是带未中惩罚的分数。四次未中对应 4 次和 5 分，参照达标均为 0，未达标就中断时这两项留空，已试次数仍保留。组均值按可判定路径计算，`stop_trials_delta` 与 `cost_delta` 使用相同的可判定配对。随机基线列出无放回抽样期望。
 - `initial_tokens` 为首请求输入量，`stop_tokens` 累计到首次命中或预算用尽，含重试。缺少必要用量或停止分数未知时留空。`tokens` 是全程已知输入用量之和，不能当作账单或归档大小。`first_try_cost` 仅用第一次失败前的连续决策。
-- `services.py` 负责服务启动与初始化，`load.c` 在协议边界处理请求和响应。时序、cgroup 与归档统一在采集流程中。数据校验、单轨迹提示、调度、评分分别在 `dataset.py`、`search.py`、`decision.py`、`scoring.py`。L4 只按给定规则汇总与筛选，L5 只呈现证据。
+- `protocol.py` 定义配置、测量安排、排序和摘要规则。`services.py` 负责服务启动与初始化，`load.c` 在协议边界处理请求和响应。时序、cgroup 与归档统一在采集流程中。数据校验、单轨迹提示、调度、评分分别在 `dataset.py`、`search.py`、`decision.py`、`scoring.py`。L4 只按给定规则汇总与筛选，L5 只呈现证据。

@@ -3,7 +3,7 @@
 
 # Runtime observations, history indexes, and local experiments
 /snapshot/runs/
-/experiment/runs/
+/experiment/**/runs/
 /runs/
 **/segments/
 *.db

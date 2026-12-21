@@ -1,1 +1,1 @@
-"""Paired OS Memory pilot. No capture, file creation or external calls on import."""
+"""Controlled comparisons of tuning histories under workload changes."""

@@ -4,12 +4,13 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from collection import read
 import model
-from snapshot import log, store as snapshots
+from collection import read
+from snapshot import log
+from snapshot import store as snapshots
+
+from . import index, manager, store
 from .retention import delete_experiment
-from . import index
-from . import manager, store
 
 
 class ManagerTests(TestCase):
@@ -42,9 +43,9 @@ class ManagerTests(TestCase):
         denied = self.capture(2, denied=True)
         skipped = self.capture(3, skip_key=self.key)
         sparse = self.capture(4, skip_key="linux.cgroup.cpu.weight")
-        unfinished = self.capture(5, quota=300000, observed_at="2026-12-01T00:00:03Z")
-        other_host = self.capture(3, host="b")
-        other_experiment = self.capture(3, experiment="other")
+        self.capture(5, quota=300000, observed_at="2026-12-01T00:00:03Z")
+        self.capture(3, host="b")
+        self.capture(3, experiment="other")
         args = dict(experiment="test", host_id="a", scope="cgroup", instance_id="example-cgroup-a")
         result = manager.context_at(self.root, [self.key, "linux.cgroup.cpu.stat"], at="2026-12-01T08:00:04+08:00", **args)
         self.assertEqual(result["anchor"]["snapshot_id"], sparse)
@@ -52,6 +53,7 @@ class ManagerTests(TestCase):
         self.assertEqual(field["coverage_at_anchor"], "not_requested")
         self.assertEqual(field["latest_attempt"]["status"], "skipped")
         self.assertEqual(field["latest_attempt"]["provenance"]["field"], "skipped")
+        self.assertEqual(field["latest_attempt"]["snapshot_id"], skipped)
         self.assertNotIn("target", field["latest_attempt"])
         self.assertEqual(field["latest_failure_since_success"]["snapshot_id"], denied)
         self.assertEqual(field["last_success"]["age_seconds"], 3)
@@ -81,9 +83,9 @@ class ManagerTests(TestCase):
         self.assertEqual([r["status"] for r in store.history(self.root, key, scope="system")], ["ok", "skipped"])
 
     def test_context_at_stays_within_target_and_boot(self):
-        first = self.capture(1)
-        replaced = self.capture(2, instance="replacement", denied=True)
-        reboot = self.capture(3, boot="00000000-0000-4000-8000-000000000002", skip_key=self.key)
+        self.capture(1)
+        self.capture(2, instance="replacement", denied=True)
+        self.capture(3, boot="00000000-0000-4000-8000-000000000002", skip_key=self.key)
         args = dict(experiment="test", host_id="a", scope="cgroup")
         def field(instance, second):
             return manager.context_at(self.root, self.key, instance_id=instance,
@@ -108,7 +110,7 @@ class ManagerTests(TestCase):
             manager.context_at(self.root, self.key, **args, boot_id=boot, anchor_id=new)
 
     def test_no_history_outside_target_or_before_first_sample(self):
-        path = self.capture(1)
+        self.capture(1)
         self.assertFalse(store.history(self.root, self.key, instance_id="other"))
         self.assertFalse(store.history(self.root, self.key, until="2026-12-01T00:00:01Z"))
         self.assertEqual(store.history(self.root, self.key, since="2026-12-01T00:00:01Z")[0]["observation"]["value"], "200000 100000")
@@ -118,7 +120,7 @@ class ManagerTests(TestCase):
         old = self.capture(1)
         failed = self.capture(3, denied=True)
         reboot = self.capture(4, boot="00000000-0000-4000-8000-000000000002")
-        other = self.capture(1, host="b")
+        self.capture(1, host="b")
         self.assertEqual([v["snapshot_id"] for v in manager.versions(self.root, "test", "a")],
                          [old, new, failed, reboot])
         self.assertEqual(manager.versions(self.root, "test", "a", at="2026-12-01T00:00:02Z")["snapshot_id"], new)
@@ -216,7 +218,8 @@ class ManagerTests(TestCase):
         self.assertEqual(result["items"], snapshots.compare(old, new, store=self.root)["items"])
 
     def test_retention_rejects_changed_protected_archive(self):
-        old, keep = self.capture(1), self.capture(2)
+        old = self.capture(1)
+        self.capture(2)
         store.sync(self.root)
         path = next((self.root / "segments").glob("*.seg"))
         data = bytearray(path.read_bytes())
