@@ -25,11 +25,11 @@ def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def read_stage(folder, workloads, stage, service):
+def read_stage(folder, workloads, stage, service, blocks):
     samples = MemoryReader(folder / "memory").trials(
         experiment=service, workloads=workloads, objective=OBJECTIVE
     )
-    tables = aggregate(samples, config_key=config_id, blocks=BLOCKS[stage])
+    tables = aggregate(samples, config_key=config_id, blocks=blocks)
     manifest = {}
     expected = {REF} if stage == "profile" else set(range(len(GRID)))
     for w in workloads:
@@ -46,12 +46,29 @@ def features(table):
     return next(iter(table.values())).samples[0].trial.features
 
 
-def load(data):
+def check_records(group, service, stage, specs, seen):
+    for w, table in group.items():
+        f = features(table)
+        if (
+            f.get("service", service) != service
+            or f["burst"] not in (0, 1)
+            or f["rate"] <= 0
+            or (specs is not None and specs[w] != f)
+        ):
+            raise ValueError(f"mismatched {stage} workload")
+        for row in table.values():
+            for sample in row.samples:
+                ids = {sample.trial.trial_id, sample.before, sample.after}
+                if len(ids) != 3 or not seen.isdisjoint(ids):
+                    raise ValueError(f"{stage} reuses trials or snapshots")
+                seen.update(ids)
+
+
+def collection(data):
+    """Turn a complete measurement run into the same stage references as a replay."""
     env = {s: json.loads((data / s / "environment.json").read_text()) for s in BLOCKS}
     profile = env["profile"]
     service = profile["service"]
-    if service not in SERVICES:
-        raise ValueError("unknown service")
     for key in (
         "service",
         "version",
@@ -69,27 +86,69 @@ def load(data):
             raise ValueError(f"measurement stages disagree on {key}")
     if len({m["seed"] for m in env.values()}) != len(env):
         raise ValueError("use independent seeds")
-    tables = {}
-    seen = set()
+    stages = []
     for stage, manifest in env.items():
         workloads = TRAIN if stage == "sources" else TEST
-        tables[stage], actual = read_stage(data / stage, workloads, stage, service)
-        if stage != manifest["stage"] or actual != manifest["trials"]:
+        if manifest["stage"] != stage or set(manifest["trials"]) != set(workloads):
             raise ValueError(f"changed {stage} data")
-        identities = {
-            ident
-            for table in tables[stage].values()
-            for row in table.values()
-            for sample in row.samples
-            for ident in (sample.trial.trial_id, sample.before, sample.after)
-        }
-        if seen.intersection(identities):
-            raise ValueError(f"{stage} reuses trials or snapshots from another stage")
-        seen.update(identities)
         specs = {
             w: {"service": service, "rate": rate, "burst": burst}
             for _, w, rate, burst, _ in jobs(stage, profile["cap"], manifest["seed"])
         }
-        if any(features(tables[stage][w]) != specs[w] for w in workloads):
-            raise ValueError(f"mismatched {stage} workload")
-    return tables["sources"], tables["profile"], tables["matrix"], tables["validation"], digest(env)
+        stages.append(
+            {
+                "stage": stage,
+                "path": stage,
+                "blocks": BLOCKS[stage],
+                "trials": manifest["trials"],
+                "specs": specs,
+            }
+        )
+    return service, stages, digest(env)
+
+
+def load(data):
+    """Read a collection directory or a frozen list of stages from several archives."""
+    if data.is_file():
+        archive = json.loads(data.read_text())
+        service, stages, fingerprint = archive["service"], archive["stages"], digest(archive)
+        data = data.parent
+    else:
+        service, stages, fingerprint = collection(data)
+    if service not in SERVICES:
+        raise ValueError("unknown service")
+    tables = {stage: {} for stage in BLOCKS}
+    seen = set()
+    for entry in stages:
+        stage, pinned = entry["stage"], entry["trials"]
+        if stage not in tables or not pinned or tables[stage].keys() & pinned.keys():
+            raise ValueError("invalid or duplicate stage workload")
+        if stage == "profile" and tuple(entry["blocks"]) != (0,):
+            raise ValueError("expected one profile measurement")
+        group, actual = read_stage(data / entry["path"], list(pinned), stage, service, entry["blocks"])
+        if actual != pinned:
+            raise ValueError(f"changed {stage} data")
+        check_records(group, service, stage, entry.get("specs"), seen)
+        tables[stage].update(group)
+    sources, profiles = tables["sources"], tables["profile"]
+    targets, validation = tables["matrix"], tables["validation"]
+    if (
+        set(sources) != set(TRAIN)
+        or not profiles
+        or profiles.keys() != targets.keys()
+        or sources.keys() & targets.keys()
+        or not validation.keys() <= targets.keys()
+    ):
+        raise ValueError("expected disjoint sources and paired profiles and targets")
+
+    def traffic(table):
+        f = features(table)
+        return f["rate"], f["burst"]
+
+    source_loads = {traffic(t) for t in sources.values()}
+    for w, profile in profiles.items():
+        if traffic(profile) in source_loads or any(
+            traffic(group[w]) != traffic(profile) for group in (targets, validation) if w in group
+        ):
+            raise ValueError(f"invalid target workload {w}")
+    return service, sources, profiles, targets, validation, fingerprint

@@ -11,14 +11,17 @@ from retrieval.tuning import select, select_shift
 
 from .dataset import features
 from .measure import GRID, REF
-from .scoring import rank
+from .scoring import CANDIDATE_MODES, rank
 
-DEFAULT_MODES = ("shift", "masked", "winner")
+DEFAULT_MODES = (*CANDIDATE_MODES, "winner")
 MODES = (*DEFAULT_MODES, "top2", "full")
 
 
-def values(m):
-    return f"{m['p99_ms']:.2f} {m['ontime_pct']:.3f} {m['batch_p05']:.0f}"
+def values(m, reference=None):
+    latency = f"{m['p99_ms']:.2f}"
+    if reference is not None:
+        latency = f"{100 * (m['p99_ms'] / reference['p99_ms'] - 1):+.2f}%"
+    return f"{latency} {m['ontime_pct']:.3f} {m['batch_p05']:.0f}"
 
 
 def describe(table):
@@ -40,7 +43,7 @@ def traffic_pairs(sources, target_burst):
     return [(pair[1 - target_burst], pair[target_burst]) for pair in by_rate.values()]
 
 
-def plan(task, seed, mode, sources, profile):
+def plan(service, task, seed, mode, sources, profile):
     """The target grid is deliberately absent. Each arm gets the same randomized layout."""
     if mode not in MODES or task in sources:
         raise ValueError("invalid condition or target")
@@ -52,7 +55,7 @@ def plan(task, seed, mode, sources, profile):
     rng.shuffle(keys)
     limit = {"winner": 1, "top2": 2}.get(mode, len(GRID))
     selected = select(sources, target=task, sources=keys, rank=rank, limit=limit)
-    if mode in ("shift", "masked"):
+    if mode in CANDIDATE_MODES:
         selected = select_shift(
             selected,
             pairs=traffic_pairs(sources, features(profile)["burst"]),
@@ -66,13 +69,13 @@ def plan(task, seed, mode, sources, profile):
         selected,
         labels=labels,
         describe=lambda w: describe(sources[w]) + " GET/s",
-        values=values,
+        values=lambda m, ref: values(m, ref if mode == "relative" else None),
         hidden_keys=hidden,
         mask="? ? ?",
     )
     menu = " ".join(f"{label}={GRID[i][0]}/{GRID[i][1]}" for i, label in labels.items())
     ref = profile[REF].metrics
-    name = features(profile)["service"].capitalize()
+    name = service.capitalize()
     lines = [
         f"Tune {name} GET after a workload change. Choose ONE new setting for the next trial.",
         (
@@ -85,7 +88,10 @@ def plan(task, seed, mode, sources, profile):
             "(100ms deadline) and batch >=3500 (5th percentile work units per 100ms)."
         ),
         "Menu letter=period_ms/weight: " + menu,
-        "Columns: letter p99_ms ontime_pct batch. * marks the source winner.",
+        (
+            "Columns: letter p99_ms ontime_pct batch. * marks the source winner. "
+            "A signed % in the p99 column is the gap from that source winner, 100*(p99/winner_p99 - 1)."
+        ),
         "Source histories (medians of three measurements, ? = withheld):",
         text,
         (

@@ -1,11 +1,14 @@
 """Offline evaluation of budgeted search. No oracle value belongs in the prompt."""
 
 import csv
+from itertools import combinations
 from math import comb
 from statistics import mean
 
 from .dataset import features
 from .measure import GRID, METRICS, REF
+
+CANDIDATE_MODES = ("relative", "absolute", "masked")
 
 
 def rank(metrics):
@@ -258,7 +261,7 @@ def shared_candidates(items):
     """Identify the nonwinner from displayed evidence alone, including for Winner comparisons."""
     candidates = {}
     for arm in items:
-        if arm["mode"] not in ("shift", "masked"):
+        if arm["mode"] not in CANDIDATE_MODES:
             continue
         task = arm["task"]
         extra = {r["config"] for r in arm["evidence"] if not r["winner"]}
@@ -330,16 +333,8 @@ def report(service, root, tables, paths, budget, tolerance, candidates):
                 stats[key + "_" + bound] = balanced((w, v if v is not None else fill) for w, v in values)
         summary.append(stats)
     write_csv(service, root / "summary.csv", summary)
-    contrasts = [
-        ("shift", "masked"),
-        ("shift", "winner"),
-        ("masked", "winner"),
-        ("shift", "top2"),
-        ("shift", "full"),
-        ("top2", "winner"),
-        ("top2", "full"),
-    ]
-    paired = [compare(rows, a, b, budget) for a, b in contrasts if a in modes and b in modes]
+    arms = list(dict.fromkeys(row["mode"] for row in rows if row["seed"] is not None))
+    paired = [compare(rows, a, b, budget) for a, b in combinations(arms, 2)]
     if paired:
         write_csv(service, root / "paired.csv", paired)
     return summary

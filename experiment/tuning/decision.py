@@ -9,20 +9,20 @@ from pathlib import Path
 from client.chat import ChatCompletions
 
 from .dataset import digest, features, load
-from .measure import GRID, TEST
+from .measure import GRID
 from .scoring import baselines, export_evidence, report, shared_candidates, threshold
 from .search import DEFAULT_MODES, MODES, ask, decode, next_prompt, plan
 
 RETRYABLE = {"timeout", "network_error", "incomplete_stream", "invalid_choice", "repeat"}
 
 
-def plans(sources, profiles, tasks, modes, seeds):
+def plans(service, sources, profiles, tasks, modes, seeds):
     pairs = [(w, seed) for w in tasks for seed in seeds]
     random.Random(2301).shuffle(pairs)
     for n, (task, seed) in enumerate(pairs):
         offset = n % len(modes)
         for mode in modes[offset:] + modes[:offset]:
-            yield plan(task, seed, mode, sources, profiles[task])
+            yield plan(service, task, seed, mode, sources, profiles[task])
 
 
 def freeze(folder, dataset, items, budget, request):
@@ -121,7 +121,7 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("--round", default="study")
     parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23, 37])
-    parser.add_argument("--tasks", choices=TEST, nargs="+", default=list(TEST))
+    parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--modes", choices=MODES, nargs="+", default=list(DEFAULT_MODES))
     parser.add_argument("--budget", type=int, default=4)
     parser.add_argument("--expected-model")
@@ -132,21 +132,22 @@ def main():
     args = parser.parse_args()
     if not args.round or Path(args.round).name != args.round or args.round == "..":
         parser.error("expected one round directory name")
-    for keys in (args.tasks, args.modes, args.seeds):
+    service, sources, profiles, targets, validation, dataset = load(args.data)
+    tasks = args.tasks or list(profiles)
+    if not set(tasks) <= profiles.keys():
+        parser.error("unknown task in dataset")
+    for keys in (tasks, args.modes, args.seeds):
         if len(keys) != len(set(keys)):
             parser.error("duplicate conditions")
     if not 0 < args.budget < len(GRID) or min(args.timeout, args.workers) <= 0:
         parser.error("invalid budget, timeout or worker count")
-    sources, profiles, targets, validation, dataset = load(args.data)
-    items = list(plans(sources, profiles, args.tasks, args.modes, args.seeds))
-    service = features(profiles[args.tasks[0]])["service"]
+    items = list(plans(service, sources, profiles, tasks, args.modes, args.seeds))
     candidates = shared_candidates(items)
-    tables = {w: targets[w] for w in args.tasks}
-    heldout = {w: validation[w] for w in args.tasks}
-    for w in args.tasks:
-        threshold(tables[w], 0.05)
-        threshold(heldout[w], 0.05)
-    folder = args.data / args.round
+    tables = {w: targets[w] for w in tasks}
+    heldout = {w: validation[w] for w in tasks if w in validation}
+    for table in (*tables.values(), *heldout.values()):
+        threshold(table, 0.05)
+    folder = (args.data.parent if args.data.is_file() else args.data) / args.round
     if args.action == "inspect":
         print(service, dataset, len(items), "paths,", len(items) * args.budget, "decision slots")
         for item in items:
@@ -173,7 +174,7 @@ def main():
     paths = run(folder, items, tables, args.budget, request, client=client, workers=args.workers)
     if client is not None:
         return
-    for task in args.tasks:
+    for task in tasks:
         for mode, order in baselines(sources, features(profiles[task])).items():
             paths.append(
                 {
@@ -194,11 +195,14 @@ def main():
     export_evidence(service, folder, sources, profiles, tables, heldout, items, paths)
     # Replay the same decisions against a second grid. Its measurements never feed back.
     for stage, grid in (("matrix", tables), ("validation", heldout)):
+        if not grid:
+            continue
+        cohort = [p for p in paths if p["task"] in grid]
         for tolerance in (0.05, 0.10):
             root = folder / stage / f"within-{round(tolerance * 100)}pct"
             root.mkdir(parents=True, exist_ok=True)
             print(stage, tolerance)
-            for row in report(service, root, grid, paths, args.budget, tolerance, candidates):
+            for row in report(service, root, grid, cohort, args.budget, tolerance, candidates):
                 print(row)
 
 

@@ -14,7 +14,10 @@ def render_history(selected, *, labels, describe, values, hidden_keys=(), mask="
             evidence = source.rows[key]
             is_winner = key == source.winner
             hidden = key in hidden_keys
-            content = mask if hidden else values(evidence.metrics)
+            reference = (
+                None if is_winner or source.winner in hidden_keys else source.rows[source.winner].metrics
+            )
+            content = mask if hidden else values(evidence.metrics, reference)
             lines.append(("*" if is_winner else "") + label + " " + content)
             trace.append(
                 {

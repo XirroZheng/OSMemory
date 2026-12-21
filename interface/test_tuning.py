@@ -15,7 +15,7 @@ class RenderTests(TestCase):
                 {"A": SourceSelection(winner=0, rows=items)},
                 labels={1: "X", 0: "Y"},
                 describe=str,
-                values=lambda m: str(m["loss"]),
+                values=lambda m, ref: str(m["loss"]),
                 hidden_keys={1},
             )
             self.assertEqual(text, "Source A\nX ?\n*Y 1")

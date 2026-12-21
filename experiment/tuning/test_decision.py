@@ -149,8 +149,10 @@ class BlindTest(TestCase):
             (folder / "environment.json").write_text(json.dumps(manifest))
         reader = self.enterContext(patch("experiment.tuning.dataset.MemoryReader"))
         reader.side_effect = lambda root: Mock(trials=Mock(return_value=self.samples[root.parent.name]))
-        self.sources, self.profiles, self.targets, self.validation, self.dataset = load(self.data)
-        self.item = plan("R15", 11, "full", self.sources, self.profiles["R15"])
+        self.service, self.sources, self.profiles, self.targets, self.validation, self.dataset = load(
+            self.data
+        )
+        self.item = plan(self.service, "R15", 11, "full", self.sources, self.profiles["R15"])
         self.request = {"expected_model": "version", "timeout": 4, "stream": True}
 
     def test_cross_service_data_is_rejected(self):
@@ -164,7 +166,7 @@ class BlindTest(TestCase):
         for name in ("nginx", "memcached", "redis"):
             for sample in profile[REF].samples:
                 sample.trial.features["service"] = name
-            arm = plan("R15", 11, "full", self.sources, profile)
+            arm = plan(name, "R15", 11, "full", self.sources, profile)
             self.assertEqual(arm["prefix"], self.item["prefix"].replace("Redis", name.capitalize()))
 
     def test_one_reused_snapshot_rejected_even_with_recomputed_digest(self):
@@ -178,20 +180,22 @@ class BlindTest(TestCase):
             load(self.data)
 
     def test_target_grid_is_sealed(self):
-        args = (self.sources, self.profiles, TEST, MODES, [11, 23])
+        args = (self.service, self.sources, self.profiles, TEST, MODES, [11, 23])
         initial = list(plans(*args))
         self.targets["R15"][1].metrics["p99_ms"] = 123456789
         self.validation["R15"][1].metrics["p99_ms"] = 123456789
         self.assertEqual(initial, list(plans(*args)))
-        self.assertEqual(len(initial), 20)
+        self.assertEqual(len(initial), len(TEST) * len(MODES) * 2)
         for arm in initial:
             self.assertNotRegex(arm["prefix"], r"private-|R[0-9]|123456789")
             self.assertFalse(any(e["source"] in TEST for e in arm["evidence"]))
 
     def test_history_budget_and_matching(self):
-        arms = {i["mode"]: i for i in plans(self.sources, self.profiles, ["R15"], MODES, [11])}
+        arms = {i["mode"]: i for i in plans(self.service, self.sources, self.profiles, ["R15"], MODES, [11])}
         sizes = {m: len(arm["evidence"]) for m, arm in arms.items()}
-        self.assertEqual(sizes, {"shift": 8, "masked": 8, "winner": 4, "top2": 8, "full": 48})
+        self.assertEqual(
+            sizes, {"absolute": 8, "relative": 8, "masked": 8, "winner": 4, "top2": 8, "full": 48}
+        )
         full = arms["full"]
         for arm in arms.values():
             self.assertEqual(arm["menu"], full["menu"])
@@ -199,7 +203,7 @@ class BlindTest(TestCase):
             self.assertEqual([e for e in arm["evidence"] if e["winner"]], arms["winner"]["evidence"])
             self.assertTrue(all({**e, "hidden": False} in full["evidence"] for e in arm["evidence"]))
         champs = {e["config"] for e in arms["winner"]["evidence"]}
-        other = {e["config"] for e in arms["shift"]["evidence"] if not e["winner"]}
+        other = {e["config"] for e in arms["absolute"]["evidence"] if not e["winner"]}
         self.assertEqual(len(other), 1)
         self.assertFalse(champs & other)
         for w in TRAIN:
@@ -210,7 +214,10 @@ class BlindTest(TestCase):
     def test_mask_changes_only_the_extra_values(self):
         for task in TEST:
             for seed in (11, 23, 37):
-                pair = [plan(task, seed, m, self.sources, self.profiles[task]) for m in ("shift", "masked")]
+                pair = [
+                    plan(self.service, task, seed, m, self.sources, self.profiles[task])
+                    for m in ("absolute", "masked")
+                ]
                 shown, hidden = pair
                 self.assertEqual(shown["menu"], hidden["menu"])
                 self.assertEqual(shown["initial"], hidden["initial"])
@@ -230,6 +237,75 @@ class BlindTest(TestCase):
                     self.assertIn(label, shown["menu"])
                     self.assertEqual(b, label + " ? ? ?")
                 self.assertEqual(count, 4)
+
+    def test_relative_changes_only_nonwinner_latency(self):
+        arms = {
+            i["mode"]: i
+            for i in plans(self.service, self.sources, self.profiles, ["R15"], DEFAULT_MODES, [11])
+        }
+        a, r = arms["absolute"], arms["relative"]
+        self.assertEqual(a["evidence"], r["evidence"])
+        self.assertEqual(a["menu"], r["menu"])
+        # An extra row can appear before its own winner. Resolve references by source.
+        winners = {e["source"]: e["config"] for e in a["evidence"] if e["winner"]}
+        expected = []
+        for e in a["evidence"]:
+            if not e["winner"]:
+                table = self.sources[e["source"]]
+                win = table[winners[e["source"]]].metrics["p99_ms"]
+                extra = table[e["config"]].metrics["p99_ms"]
+                expected.append(f"{100 * (extra / win - 1):+.2f}%")
+        feedback = {"A": {"p99_ms": 121.25, "ontime_pct": 100, "batch_p05": 4000}}
+        original = next_prompt(a, feedback, 4).splitlines()
+        relative = next_prompt(r, feedback, 4).splitlines()
+        changed = []
+        for x, y in zip(original, relative, strict=True):
+            if x != y:
+                label, _, other = x.split(" ", 2)
+                gap = y.split()[1]
+                self.assertEqual(y, f"{label} {gap} {other}")
+                changed.append(gap)
+        self.assertEqual(changed, expected)
+        self.assertIn("A 121.25 100.000 4000", relative)
+
+    def test_replay_with_partial_validation_and_pinned_stages(self):
+        archive = self.data / "archives.json"
+        stages = []
+        for stage, samples in self.samples.items():
+            if stage == "validation":
+                samples[:] = [r for r in samples if r.trial.workload == "R16"]
+            for sample in samples:
+                sample.trial.features.pop("service")
+            trials = {
+                w: trial_digest(s for s in samples if s.trial.workload == w)
+                for w in sorted({s.trial.workload for s in samples})
+            }
+            stages.append({"stage": stage, "path": stage, "blocks": BLOCKS[stage], "trials": trials})
+        archive.write_text(json.dumps({"service": "redis", "stages": stages}))
+        args = [str(archive), "--seeds", "11", "--budget", "1"]
+        client = Mock(model="m", reasoning_effort=None)
+        client.complete_text.side_effect = lambda msg, **kw: reply(msg.split("Allowed letters: ")[1][0])
+        with (
+            patch.object(decision.ChatCompletions, "from_profile", return_value=client),
+            patch("sys.stdout", new=StringIO()),
+        ):
+            with patch("sys.argv", ["decide", "infer", *args, "--expected-model", "version"]):
+                decision.main()
+            with patch("sys.argv", ["decide", "score", *args]):
+                decision.main()
+        self.assertEqual(client.complete_text.call_count, 8)
+        for stage, expected in (("matrix", set(TEST)), ("validation", {"R16"})):
+            with (self.data / "study" / stage / "within-5pct" / "paths.csv").open() as f:
+                self.assertEqual({r["task"] for r in csv.DictReader(f)}, expected)
+        stages.append(stages[0])
+        archive.write_text(json.dumps({"service": "redis", "stages": stages}))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            load(archive)
+        stages.pop()
+        stages[0]["trials"]["R15"] = "changed"
+        archive.write_text(json.dumps({"service": "redis", "stages": stages}))
+        with self.assertRaisesRegex(ValueError, "changed profile"):
+            load(archive)
 
     def test_unique_declared_answer_and_single_format_retry(self):
         label = next(k for k, i in self.item["menu"].items() if i != REF)
@@ -373,7 +449,7 @@ class BlindTest(TestCase):
             with patch("sys.argv", ["decide", "infer", *args, "--expected-model", "version"]):
                 decision.main()
                 decision.main()
-            self.assertEqual(client.complete_text.call_count, 12)
+            self.assertEqual(client.complete_text.call_count, 4 * len(DEFAULT_MODES))
             profile.reset_mock()
             with patch("sys.argv", ["decide", "score", *args]):
                 decision.main()
@@ -388,7 +464,7 @@ class BlindTest(TestCase):
         self.assertNotIn("private-", str(grid))
         with (self.data / "study" / "history.csv").open() as f:
             history = list(csv.DictReader(f))
-        self.assertEqual(len(history), 4 + 8 + 8)
+        self.assertEqual(len(history), 4 + 3 * 8)
         self.assertEqual(sum(int(r["hidden"]) for r in history), 4)
         self.assertEqual({r["source"] for r in history}, set(TRAIN))
         self.assertNotIn("private-", str(history))
@@ -408,7 +484,7 @@ class BlindTest(TestCase):
             self.assertEqual(len(list(csv.DictReader(f))), len(GRID))
         self.assertEqual([r["choices"] for r in a], [r["choices"] for r in b])
         self.assertNotEqual(a[0]["limit_ms"], b[0]["limit_ms"])
-        self.assertEqual(len((result / "paired.csv").read_text().splitlines()), 4)
+        self.assertEqual(len((result / "paired.csv").read_text().splitlines()), 7)
         for order in baselines(self.sources, {"rate": 144000, "burst": 0}).values():
             self.assertEqual(set(order), set(range(12)) - {REF})
 
@@ -485,17 +561,17 @@ class ScoringTests(TestCase):
 
     def test_unknown_pair_is_bounded_not_imputed(self):
         rows = [
-            {"task": "T", "seed": 1, "mode": "shift", "tested": 2, "cost": None, "hit4": None},
+            {"task": "T", "seed": 1, "mode": "absolute", "tested": 2, "cost": None, "hit4": None},
             {"task": "T", "seed": 1, "mode": "winner", "tested": 4, "cost": 3, "hit4": 1},
         ]
-        result = compare(rows, "shift", "winner", 4)
+        result = compare(rows, "absolute", "winner", 4)
         self.assertIsNone(result["cost_delta"])
         self.assertEqual((result["delta_low"], result["delta_high"]), (0, 2))
 
     def test_match_seeds_then_average_tasks(self):
         rows = []
         for task, seed, a, b in (("x", 1, 1, 2), ("x", 2, 1, 2), ("y", 1, 5, 2), ("y", 2, None, 1)):
-            for mode, cost in (("shift", a), ("winner", b)):
+            for mode, cost in (("absolute", a), ("winner", b)):
                 rows.append(
                     {
                         "task": task,
@@ -506,8 +582,8 @@ class ScoringTests(TestCase):
                         "hit4": cost != 5,
                     }
                 )
-        result = compare(rows, "shift", "winner", 4)
+        result = compare(rows, "absolute", "winner", 4)
         self.assertEqual(result["paired"], 3)
         self.assertEqual(result["cost_delta"], 1)
         with self.assertRaisesRegex(ValueError, "unmatched"):
-            compare(rows[:-1], "shift", "winner", 4)
+            compare(rows[:-1], "absolute", "winner", 4)
