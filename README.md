@@ -50,4 +50,4 @@ Redis、Memcached 和 Nginx 的性能网格来自 Linux 实测。模型按冻结
 
 宿主程序为每个授权目标创建一个 `MemoryInterface`，对调用方开放 `call({"operation": ..., "arguments": ...})`。八项操作覆盖参数发现、当前观测、版本列表、快照读取、历史序列、时刻还原、两轮比较和相关历史检索。见 [使用示例及访问范围](interface/README.md)。实时读取不会自动写入历史。
 
-对接支持函数调用的 Chat Completions 或 Responses 兼容 API 时，参见 [模型客户端与配置](client/README.md)。模型客户端是五层之外的可选调用方。导入模块、构造接口和查看工具清单均不会发送模型请求。
+L5 只定义本地访问权限、读操作和工具。模型由五层之外的宿主通过 [Model 接口和 Responses 适配器](client/README.md) 接入。模型 ID 和端点只进本机配置。导入模块、构造接口和查看工具清单均不会发送模型请求。

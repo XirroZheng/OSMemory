@@ -6,10 +6,11 @@ from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from client.chat import ModelError
+from client import ModelError, Responses
 from memory.trials import ArchivedTrial
 from retrieval.tuning import Evidence
 
@@ -291,10 +292,10 @@ class BlindTest(TestCase):
             stages.append({"stage": stage, "path": stage, "blocks": BLOCKS[stage], "trials": trials})
         archive.write_text(json.dumps({"service": "redis", "stages": stages}))
         args = [str(archive), "--seeds", "11", "--budget", "1"]
-        client = Mock(model="m", reasoning_effort=None)
+        client = Mock(model="m", protocol="responses", endpoint_sha256="abc", reasoning_effort=None)
         client.complete_text.side_effect = lambda msg, **kw: reply(msg.split("Allowed letters: ")[1][0])
         with (
-            patch.object(decision.ChatCompletions, "from_profile", return_value=client),
+            patch.object(decision, "load_model", return_value=client),
             patch("sys.stdout", new=StringIO()),
         ):
             with patch("sys.argv", ["decide", "infer", *args, "--expected-model", "version"]):
@@ -392,6 +393,48 @@ class BlindTest(TestCase):
         self.assertEqual(result, trajectory(path, self.item, table, 4, self.request, client))
         self.assertEqual(client.complete_text.call_count, 3)
 
+    def test_concurrent_arms_send_only_their_own_prompt(self):
+        arms = list(plans(self.service, self.sources, self.profiles, ["R15"], ["masked", "winner"], [11]))
+        menu = arms[0]["menu"]
+        labels = [label for label, i in menu.items() if i != REF]
+        expected = {}
+        for arm, first in zip(arms, labels[:2], strict=True):
+            feedback = {first: self.targets["R15"][menu[first]].metrics}
+            expected[next_prompt(arm, {}, 2)] = first
+            expected[next_prompt(arm, feedback, 2)] = labels[2]
+        # Both arms must issue their requests concurrently through the same adapter.
+        barrier = Barrier(2, timeout=5)
+
+        def respond(request, **kwargs):
+            barrier.wait()
+            self.assertFalse(request["store"])
+            self.assertTrue(request["stream"])
+            self.assertFalse({"previous_response_id", "conversation", "tools"} & request.keys())
+            [message] = request["input"]
+            self.assertEqual(set(message), {"role", "content"})
+            self.assertEqual(message["role"], "user")
+            text = expected[message["content"]]
+            return {
+                "model": "version",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": text}],
+                    }
+                ],
+            }
+
+        client = Responses(url="https://fixture.invalid/v1/responses", model="m", api_key="fixture")
+        with (
+            patch("client.transport.Transport.post", side_effect=respond),
+            patch("sys.stdout", new=StringIO()),
+        ):
+            paths = decision.run(self.data, arms, self.targets, 2, self.request, client=client, workers=2)
+        for path, first in zip(paths, labels[:2], strict=True):
+            self.assertEqual(path["choices"], [menu[first], menu[labels[2]]])
+
     def test_frozen_round(self):
         folder = self.data / "experiment"
         freeze(folder, self.dataset, [self.item], 4, self.request)
@@ -486,7 +529,7 @@ class BlindTest(TestCase):
             trajectory(*args)
 
     def test_cli_and_offline_score(self):
-        client = Mock(model="m", reasoning_effort="low")
+        client = Mock(model="m", protocol="responses", endpoint_sha256="abc", reasoning_effort="low")
 
         def choose(msg, **kwargs):
             return reply("FINAL=" + msg.split("Allowed letters: ")[1][0])
@@ -494,12 +537,21 @@ class BlindTest(TestCase):
         client.complete_text.side_effect = choose
         args = [str(self.data), "--tasks", "R15", "--seeds", "11"]
         with (
-            patch.object(decision.ChatCompletions, "from_profile", return_value=client) as profile,
+            patch.object(decision, "load_model", return_value=client) as profile,
             patch("sys.stdout", new=StringIO()),
         ):
-            with patch("sys.argv", ["decide", "infer", *args, "--expected-model", "version"]):
+            infer = ["decide", "infer", *args, "--expected-model", "version"]
+            with patch("sys.argv", [*infer, "--profile", "lab", "--effort", "low"]):
                 decision.main()
                 decision.main()
+                profile.assert_called_with("lab", reasoning_effort="low")
+                for field in ("model", "protocol", "endpoint_sha256", "reasoning_effort"):
+                    with (
+                        self.subTest(field=field),
+                        patch.object(client, field, "changed"),
+                        self.assertRaisesRegex(ValueError, "transport changed"),
+                    ):
+                        decision.main()
             self.assertEqual(client.complete_text.call_count, 4 * len(DEFAULT_MODES))
             profile.reset_mock()
             logs = self.data / "study"

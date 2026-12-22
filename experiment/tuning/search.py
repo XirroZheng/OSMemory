@@ -5,7 +5,7 @@ import re
 import time
 from datetime import UTC, datetime
 
-from client.chat import ModelError
+from client import ModelError
 from interface.tuning import render_history
 from retrieval.tuning import select, select_shift
 
@@ -135,6 +135,7 @@ def decode(item, feedback, reply, expected):
 
 
 def ask(client, prompt, request):
+    """Use a fresh text request per attempt. The prompt already includes this arm's feedback."""
     started = datetime.now(UTC).isoformat()
     start = time.monotonic()
     try:

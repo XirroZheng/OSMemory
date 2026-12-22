@@ -1,43 +1,109 @@
-"""Map non-streaming Responses requests to the same read-only tool loop as Chat Completions."""
+"""Stateless Responses adapter. Only the caller of turn owns tool continuations."""
+
+import hashlib
+import os
+
+from .model import Model, ModelError, ToolCall, Turn
+from .transport import Transport
 
 
-def request_fields(messages, definitions):
-    # Each call is followed immediately by its result, including parallel calls.
-    outputs = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
-    items = []
-    for message in messages:
-        if message["role"] == "tool":
-            continue
-        if message.get("tool_calls"):
-            for call in message["tool_calls"]:
-                uid = call["id"]
-                items.append(dict(type="function_call", call_id=uid, **call["function"]))
-                items.append(dict(type="function_call_output", call_id=uid, output=outputs[uid]))
-        else:
-            items.append(message)
-    fields = {"input": items, "store": False}
-    if definitions:
-        fields["tools"] = [dict(type="function", strict=False, **spec) for spec in definitions]
-    return fields
+def _parse(response):
+    if response.get("error"):
+        raise ModelError("invalid_response")
+    if response.get("status") == "incomplete":
+        reason = (response.get("incomplete_details") or {}).get("reason")
+        raise ModelError("content_filter" if reason == "content_filter" else "length")
+    model, items = response["model"], response["output"]
+    if (
+        response["status"] != "completed"
+        or not isinstance(model, str)
+        or not model.strip()
+        or not isinstance(items, list)
+    ):
+        raise ModelError("invalid_response")
 
-
-def normalize(response):
-    """The common loop checks IDs, argument types, tool permissions and termination."""
-    if response.get("error") or response.get("status") not in ("completed", "incomplete"):
-        raise ValueError("unsuccessful response")
     text, calls = [], []
-    for item in response["output"]:
-        if item["type"] == "function_call":
-            calls.append({"type": "function", "id": item["call_id"],
-                          "function": {"name": item["name"], "arguments": item["arguments"]}})
-        elif item["type"] == "message" and item["role"] == "assistant":
-            text.extend(part["text"] for part in item["content"] if part["type"] == "output_text")
-    reason = "tool_calls" if calls else "stop"
-    if response["status"] == "incomplete":
-        detail = response.get("incomplete_details") or {}
-        reason = "content_filter" if detail.get("reason") == "content_filter" else "length"
-    usage = response.get("usage") or {}
-    message = {"role": "assistant", "content": "".join(text) or None, "tool_calls": calls}
-    return {"model": response.get("model"), "choices": [{"message": message, "finish_reason": reason}],
-            "usage": {"prompt_tokens": usage.get("input_tokens"), "completion_tokens": usage.get("output_tokens"),
-                      "total_tokens": usage.get("total_tokens")}}
+    for item in items:
+        kind = item["type"]
+        if kind == "reasoning":
+            continue
+        if item.get("status", "completed") != "completed":
+            raise ModelError("invalid_response")
+        if kind == "function_call":
+            calls.append(ToolCall(item["call_id"], item["name"], item["arguments"]))
+        elif kind == "message" and item["role"] == "assistant" and isinstance(item["content"], list):
+            for part in item["content"]:
+                if part["type"] == "refusal":
+                    raise ModelError("refusal")
+                if part["type"] != "output_text" or not isinstance(part["text"], str):
+                    raise ModelError("invalid_response")
+                text.append(part["text"])
+        else:
+            raise ModelError("invalid_response")
+    raw = response.get("usage")
+    usage = {}
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ModelError("invalid_response")
+        for source, dest in (
+            ("input_tokens", "prompt_tokens"),
+            ("output_tokens", "completion_tokens"),
+            ("total_tokens", "total_tokens"),
+        ):
+            value = raw.get(source)
+            if value is not None:
+                if type(value) is not int or value < 0:
+                    raise ModelError("invalid_response")
+                usage[dest] = value
+    return Turn(model, "".join(text), tuple(calls), usage, tuple(items) if calls else None)
+
+
+class Responses(Model):
+    protocol = "responses"
+
+    def __init__(self, *, url, model, api_key, reasoning_effort=None):
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("expected a model ID")
+        if reasoning_effort is not None and (
+            not isinstance(reasoning_effort, str) or not reasoning_effort.strip()
+        ):
+            raise ValueError("invalid reasoning effort")
+        self._transport = Transport(url=url, api_key=api_key)
+        self.model = model.strip()
+        self.reasoning_effort = reasoning_effort
+        self.endpoint_sha256 = hashlib.sha256(url.encode()).hexdigest()
+
+    @classmethod
+    def from_env(cls):
+        return cls(
+            url=os.environ["OSMEMORY_API_URL"],
+            model=os.environ["OSMEMORY_MODEL"],
+            api_key=os.environ["OSMEMORY_API_KEY"],
+            reasoning_effort=os.environ.get("OSMEMORY_REASONING_EFFORT"),
+        )
+
+    def turn(
+        self, prompt, *, timeout, instructions=None, tools=(), history=(), stream=False, on_text=None
+    ):
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("expected a nonempty prompt")
+        if on_text is not None and not stream:
+            raise ValueError("text previews require streaming")
+        items = [{"role": "user", "content": prompt}]
+        for previous, outputs in history:
+            items.extend(previous.continuation)
+            for call, output in zip(previous.calls, outputs, strict=True):
+                items.append({"type": "function_call_output", "call_id": call.id, "output": output})
+        request = {"model": self.model, "input": items, "store": False, "stream": stream}
+        if instructions:
+            request["instructions"] = instructions
+        if tools:
+            request["tools"] = [{**spec, "type": "function", "strict": False} for spec in tools]
+            request["include"] = ["reasoning.encrypted_content"]
+        if self.reasoning_effort is not None:
+            request["reasoning"] = {"effort": self.reasoning_effort}
+        response = self._transport.post(request, timeout=timeout, on_text=on_text)
+        try:
+            return _parse(response)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            raise ModelError("invalid_response") from None

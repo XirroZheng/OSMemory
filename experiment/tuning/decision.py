@@ -6,7 +6,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from client.chat import ChatCompletions
+from client import load_model
 
 from .dataset import features, load
 from .protocol import DEFAULT_MODES, GRID, MODES, digest
@@ -39,7 +39,7 @@ def freeze(folder, dataset, items, budget, request):
     if request is None:
         header["transport"] = {**saved["transport"], **RETRY_POLICY}
     if saved != header:
-        raise ValueError("data, schedule or model changed; use a new round")
+        raise ValueError("data, schedule or transport changed; use a new round")
     return saved["transport"]
 
 
@@ -125,6 +125,7 @@ def main():
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--modes", choices=MODES, nargs="+", default=list(DEFAULT_MODES))
     parser.add_argument("--budget", type=int, default=4)
+    parser.add_argument("--profile", default="main")
     parser.add_argument("--expected-model")
     parser.add_argument("--effort")
     parser.add_argument("--stream", action="store_true")
@@ -160,10 +161,10 @@ def main():
     if args.action == "infer":
         if not args.expected_model:
             parser.error("infer requires --expected-model")
-        client = ChatCompletions.from_profile()
-        if args.effort:
-            client.reasoning_effort = args.effort
+        client = load_model(args.profile, reasoning_effort=args.effort)
         request = {
+            "protocol": client.protocol,
+            "endpoint_sha256": client.endpoint_sha256,
             "model": client.model,
             "expected_model": args.expected_model,
             "stream": args.stream,

@@ -14,7 +14,7 @@ L5 提供进程内的 `MemoryInterface.call(request)` 和模型工具适配器 `
 | 查找相近历史及变化 | L4 `Query`、`Change`、`search_report` | 原样保留筛选统计、命中顺序和引用 |
 | 约束访问和返回量 | L5 `MemoryInterface`、`Limits` | 绑定授权范围、分页、整值省略与结构化错误 |
 | 让模型发现和调用工具 | L5 `Tools.definitions`、`Tools.invoke` | 只公布可用操作，每次调用仍经过统一入口 |
-| 与外部模型进行多轮交互 | [client](../client/README.md) | 模型端需支持 Chat Completions 或 Responses 函数调用，宿主限制轮次、次数、时间和字节 |
+| 与外部模型进行多轮交互 | [client](../client/README.md) | 宿主按 Model 接口调用模型，限制轮次、次数、时间和字节。内置适配器采用 Responses 函数调用 |
 | 记录一次问答的开销和证据 ID | 客户端返回值 | 只返回本次统计，不保存会话。提供方未上报的用量记为 null |
 | 自动执行调参、判断优化因果、跨硬件迁移 | 现有下层缺少受控执行、实验对照或跨环境匹配能力 | 暂不提供这些工具 |
 

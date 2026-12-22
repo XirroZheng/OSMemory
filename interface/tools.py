@@ -85,6 +85,10 @@ class Tools:
                                  (p.name for p in params if p.default is Parameter.empty))
                 self._definitions[name] = dict(name=name, description=_DESCRIPTIONS[name], parameters=schema)
 
+    def for_question(self):
+        """Reuse the authorization scope, with a fresh set of anonymized boot labels."""
+        return Tools(self._session)
+
     def definitions(self):
         return deepcopy(list(self._definitions.values()))
 
