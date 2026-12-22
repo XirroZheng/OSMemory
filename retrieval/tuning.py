@@ -75,11 +75,14 @@ def select(tables, *, target, sources, rank, limit) -> dict[str, SourceSelection
     return selected
 
 
-def select_shift(ranked, *, pairs, feasible, exclude=()) -> dict[str, SourceSelection]:
+def select_shift(
+    ranked, *, pairs, feasible, exclude=(), choose_alternative=None
+) -> dict[str, SourceSelection]:
     """Keep local winners plus one never-winner whose rank improves across paired sources.
 
     Each pair is (other condition, target-like condition). Supply the complete
-    per-source rankings from select. The caller defines pairing and feasibility.
+    per-source rankings from select. If supplied, choose_alternative picks from
+    the other eligible keys in sorted order. An empty pool leaves winners only.
     """
     pairs = tuple(pairs)
     members = [w for other, similar in pairs for w in (other, similar)]
@@ -90,15 +93,22 @@ def select_shift(ranked, *, pairs, feasible, exclude=()) -> dict[str, SourceSele
     candidates.difference_update(exclude)
     candidates.difference_update(s.winner for s in ranked.values())
     eligible = [k for k in candidates if all(feasible(s.rows[k].metrics) for s in ranked.values())]
-    if not eligible:
-        raise ValueError("no feasible shared nonwinner")
 
     def priority(key):
         gain = sum(positions[a][key] - positions[b][key] for a, b in pairs)
         return -gain, key
 
-    extra = min(eligible, key=priority)
-    return {
-        w: SourceSelection(s.winner, {s.winner: s.rows[s.winner], extra: s.rows[extra]})
-        for w, s in ranked.items()
-    }
+    extra = min(eligible, key=priority, default=None)
+    if choose_alternative is not None and eligible:
+        others = sorted(k for k in eligible if k != extra)
+        extra = choose_alternative(others) if others else None
+        if others and extra not in others:
+            raise ValueError("expected an alternative from the eligible keys")
+
+    selected = {}
+    for w, source in ranked.items():
+        rows = {source.winner: source.rows[source.winner]}
+        if extra is not None:
+            rows[extra] = source.rows[extra]
+        selected[w] = SourceSelection(source.winner, rows)
+    return selected

@@ -6,11 +6,11 @@ from math import comb
 from statistics import mean
 
 from .dataset import features
-from .protocol import CANDIDATE_MODES, GRID, METRICS, REF, rank
+from .protocol import CANDIDATE_MODES, GRID, METRICS, rank
 
 
-def baselines(sources, profile):
-    """Two deterministic orders, using only the four source grids and target features."""
+def baselines(sources, profile, *, start, candidate=None):
+    """Rank untried settings using only source evidence and the known target load."""
 
     def distance(w):
         f = features(sources[w])
@@ -19,10 +19,15 @@ def baselines(sources, profile):
     orders = {w: sorted(table, key=lambda i: (rank(table[i].metrics), i)) for w, table in sources.items()}
     nearest = orders[min(sources, key=distance)]
     consensus = sorted(nearest, key=lambda i: (sum(order.index(i) for order in orders.values()), i))
-    return {
-        "nearest": [i for i in nearest if i != REF],
-        "mean_rank": [i for i in consensus if i != REF],
+    result = {
+        "nearest": [i for i in nearest if i != start],
+        "mean_rank": [i for i in consensus if i != start],
     }
+    if candidate is not None:
+        if candidate not in result["nearest"]:
+            raise ValueError("expected an untried candidate")
+        result["candidate_first"] = [candidate, *(i for i in result["nearest"] if i != candidate)]
+    return result
 
 
 def threshold(table, tolerance):
@@ -32,13 +37,13 @@ def threshold(table, tolerance):
     return min(feasible.values()) * (1 + tolerance)
 
 
-def evaluate(table, choices, budget, tolerance):
+def evaluate(table, choices, budget, tolerance, *, start):
     """T=0 for an adequate starting point, B+1 for a complete miss, None if unknown."""
-    if len({REF, *choices}) != len(choices) + 1 or len(choices) > budget:
+    if len({start, *choices}) != len(choices) + 1 or len(choices) > budget:
         raise ValueError("expected distinct new choices within budget")
     limit = threshold(table, tolerance)
     first, best_ms, violations = None, None, 0
-    for step, i in enumerate([REF, *choices]):
+    for step, i in enumerate([start, *choices]):
         deficit, ms = rank(table[i].metrics)
         if deficit:
             violations += int(step > 0)
@@ -64,12 +69,12 @@ def evaluate(table, choices, budget, tolerance):
     )
 
 
-def random_search(table, budget, tolerance):
-    """Exact expectation for sampling without replacement after observing REF."""
+def random_search(table, budget, tolerance, *, start):
+    """Exact expectation for sampling without replacement after the initial observation."""
     limit = threshold(table, tolerance)
     good = {i for i, x in table.items() if not rank(x.metrics)[0] and x.metrics["p99_ms"] <= limit}
     n = len(table) - 1
-    prob = [1.0 if REF in good else 1 - comb(n - len(good), k) / comb(n, k) for k in range(budget + 1)]
+    prob = [1.0 if start in good else 1 - comb(n - len(good), k) / comb(n, k) for k in range(budget + 1)]
     return {
         "cost": sum(1 - p for p in prob),
         "stop_trials": sum(1 - p for p in prob[:-1]),
@@ -121,11 +126,17 @@ def compare(rows, method, control, budget):
         for k, a in left.items()
         if a["tested"] == right[k]["tested"] == budget
     ]
-    bounds = []
+    bounds, early = [], []
     for key, row in left.items():
         low, high = cost_range(row, budget)
         other_low, other_high = cost_range(right[key], budget)
         bounds.append((key[0], low - other_high, high - other_low))
+        if budget >= 2:
+            # After two observed misses, Hit@2 is known even if the final cost is missing.
+            worst = int(high <= 2) - int(other_low <= 2)
+            best = int(low <= 2) - int(other_high <= 2)
+            early.append((key[0], worst, best))
+    known_early = [(w, lo) for w, lo, hi in early if lo == hi]
     return {
         "delta_low": balanced((w, lo) for w, lo, _ in bounds),
         "delta_high": balanced((w, hi) for w, _, hi in bounds),
@@ -142,6 +153,10 @@ def compare(rows, method, control, budget):
         "stop_token_delta": balanced(tokens),
         "cost_delta": balanced(deltas),
         "stop_trials_delta": balanced(differences("stop_trials")),
+        "hit2_delta": balanced(known_early),
+        "hit2_pairs": len(known_early),
+        "hit2_low": balanced((w, lo) for w, lo, _ in early),
+        "hit2_high": balanced((w, hi) for w, _, hi in early),
         "hit_delta": balanced(hits),
         "wins": sum(x < 0 for _, x in deltas),
         "ties": sum(x == 0 for _, x in deltas),
@@ -224,7 +239,9 @@ def export_evidence(service, folder, sources, profiles, tables, heldout, items, 
     for path in paths:
         table = tables[path["task"]]
         best = None
-        for k, i in enumerate([REF, *path["choices"]]):
+        if path["start"] not in profiles[path["task"]]:
+            raise ValueError("starting configuration does not match the profile")
+        for k, i in enumerate([path["start"], *path["choices"]]):
             metrics = table[i].metrics
             deficit, ms = rank(metrics)
             if not deficit:
@@ -270,9 +287,10 @@ def shared_candidates(items):
             continue
         task = arm["task"]
         extra = {r["config"] for r in arm["evidence"] if not r["winner"]}
-        if len(extra) != 1 or candidates.setdefault(task, extra) != extra:
-            raise ValueError("expected one shared nonwinner per target")
-    return {task: next(iter(extra)) for task, extra in candidates.items()}
+        candidate = next(iter(extra), None)
+        if len(extra) > 1 or candidates.setdefault(task, candidate) != candidate:
+            raise ValueError("expected the same candidate or no candidate for each target")
+    return candidates
 
 
 def candidate_stats(candidate, table, choices, result):
@@ -294,11 +312,14 @@ def candidate_stats(candidate, table, choices, result):
 
 
 def report(service, root, tables, paths, budget, tolerance, candidates, arms):
-    rows = []
+    rows, starts = [], {}
     for path in paths:
-        table = tables[path["task"]]
-        result = evaluate(table, path["choices"], budget, tolerance)
-        extra = candidate_stats(candidates.get(path["task"]), table, path["choices"], result)
+        task, start = path["task"], path["start"]
+        if starts.setdefault(task, start) != start:
+            raise ValueError("different starting configurations within a target")
+        table = tables[task]
+        result = evaluate(table, path["choices"], budget, tolerance, start=start)
+        extra = candidate_stats(candidates.get(task), table, path["choices"], result)
         rows.append({**path, **result, **search_usage(path, result, budget), **extra})
     # Keep the expectation separate from the outcomes of actual paths.
     for task, table in tables.items():
@@ -307,7 +328,8 @@ def report(service, root, tables, paths, budget, tolerance, candidates, arms):
                 **dict.fromkeys(rows[0]),
                 "task": task,
                 "mode": "random",
-                **random_search(table, budget, tolerance),
+                "start": starts[task],
+                **random_search(table, budget, tolerance, start=starts[task]),
             }
         )
     write_csv(service, root / "paths.csv", rows)

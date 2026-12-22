@@ -10,14 +10,14 @@ from .protocol import (
     GRID,
     METRICS,
     OBJECTIVE,
-    REF,
     TEST,
     TRAIN,
     block_seeds,
     config_id,
     digest,
-    jobs,
+    starting_configs,
     trial_digest,
+    workloads,
 )
 from .services import SERVICES
 
@@ -28,10 +28,10 @@ def read_stage(folder, workloads, stage, service, blocks):
     )
     tables = aggregate(samples, config_key=config_id, blocks=blocks)
     manifest = {}
-    expected = {REF} if stage == "profile" else set(range(len(GRID)))
+    count = 1 if stage == "profile" else len(GRID)
     for w in workloads:
         table = tables.get(w, {})
-        if set(table) != expected:
+        if len(table) != count:
             raise ValueError(f"incomplete grid for {w}")
         if any(row.metrics.keys() != set(METRICS) or row.metrics["p99_ms"] <= 0 for row in table.values()):
             raise ValueError(f"invalid measurements for {w}")
@@ -95,12 +95,12 @@ def collection(data):
             requests.add(request)
             if stage != "profile":
                 orders.add(order)
-        workloads = TRAIN if stage == "sources" else TEST
-        if manifest["stage"] != stage or set(manifest["trials"]) != set(workloads):
+        names = TRAIN if stage == "sources" else TEST
+        if manifest["stage"] != stage or set(manifest["trials"]) != set(names):
             raise ValueError(f"changed {stage} data")
         specs = {
             w: {"service": service, "rate": rate, "burst": burst}
-            for _, w, rate, burst, _ in jobs(stage, profile["cap"], manifest["seed"])
+            for w, rate, burst in workloads(stage, profile["cap"])
         }
         stages.append(
             {
@@ -116,7 +116,8 @@ def collection(data):
 
 def load(data):
     """Read a collection directory or a frozen list of stages from several archives."""
-    if data.is_file():
+    data_is_collection = data.is_dir()
+    if not data_is_collection:
         archive = json.loads(data.read_text())
         service, stages, fingerprint = archive["service"], archive["stages"], digest(archive)
         data = data.parent
@@ -149,6 +150,11 @@ def load(data):
         or not validation.keys() <= targets.keys()
     ):
         raise ValueError("expected disjoint sources and paired profiles and targets")
+
+    if data_is_collection:
+        for task, start in starting_configs(sources).items():
+            if set(profiles[task]) != {start}:
+                raise ValueError(f"profile does not match predecessor winner for {task}")
 
     def traffic(table):
         f = features(table)

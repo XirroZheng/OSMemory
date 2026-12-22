@@ -10,7 +10,7 @@ from interface.tuning import render_history
 from retrieval.tuning import select, select_shift
 
 from .dataset import features
-from .protocol import CANDIDATE_MODES, GRID, MODES, REF, rank
+from .protocol import CANDIDATE_MODES, GRID, MODES, rank
 
 
 def values(m, reference=None):
@@ -43,6 +43,7 @@ def plan(service, task, seed, mode, sources, profile):
     """The target grid is deliberately absent. Each arm gets the same randomized layout."""
     if mode not in MODES or task in sources:
         raise ValueError("invalid condition or target")
+    (start,) = profile
     rng = random.Random(f"{task}-{seed}")
     order = list(range(len(GRID)))
     rng.shuffle(order)
@@ -51,26 +52,32 @@ def plan(service, task, seed, mode, sources, profile):
     rng.shuffle(keys)
     limit = {"winner": 1, "top2": 2}.get(mode, len(GRID))
     selected = select(sources, target=task, sources=keys, rank=rank, limit=limit)
-    if mode in CANDIDATE_MODES:
+    history_labels = labels
+    if mode in CANDIDATE_MODES or mode == "placebo":
+        # The candidate is fixed across all layout seeds for a service and task.
+        other = random.Random(f"control:{service}:{task}:2701").choice if mode == "placebo" else None
         selected = select_shift(
             selected,
             pairs=traffic_pairs(sources, features(profile)["burst"]),
             feasible=lambda m: rank(m)[0] == 0,
-            exclude={REF},
+            exclude={start},
+            choose_alternative=other,
         )
+        # Different candidates must occupy the same row, independent of their menu letters.
+        history_labels = {s.winner: labels[s.winner] for s in selected.values()} | labels
     hidden = set()
-    if mode == "masked":
+    if mode in ("masked", "placebo"):
         hidden = {k for src in selected.values() for k in src.rows if k != src.winner}
     text, trace = render_history(
         selected,
-        labels=labels,
+        labels=history_labels,
         describe=lambda w: describe(sources[w]) + " GET/s",
         values=lambda m, ref: values(m, ref if mode == "relative" else None),
         hidden_keys=hidden,
         mask="? ? ?",
     )
     menu = " ".join(f"{label}={GRID[i][0]}/{GRID[i][1]}" for i, label in labels.items())
-    ref = profile[REF].metrics
+    ref = profile[start].metrics
     name = service.capitalize()
     lines = [
         f"Tune {name} GET after a workload change. Choose ONE new setting for the next trial.",
@@ -91,7 +98,7 @@ def plan(service, task, seed, mode, sources, profile):
         "Source histories (medians of three measurements, ? = withheld):",
         text,
         (
-            f"Target {describe(profile)} GET/s. Initial measurement: {labels[REF]} {values(ref)} "
+            f"Target {describe(profile)} GET/s. Initial measurement: {labels[start]} {values(ref)} "
             f"(throttled periods {ref['throttled_pct']:.1f}%, CPU pressure {ref['pressure_pct']:.1f}%)."
         ),
     ]
@@ -102,14 +109,15 @@ def plan(service, task, seed, mode, sources, profile):
         "prefix": "\n".join(lines),
         "menu": {label: i for i, label in labels.items()},
         "evidence": trace,
-        "initial": profile[REF].samples[0].trial.trial_id,
+        "start": start,
+        "initial": profile[start].samples[0].trial.trial_id,
     }
 
 
 def next_prompt(item, feedback, budget):
     """Only completed trials from this trajectory can appear in feedback."""
     menu = item["menu"]
-    remaining = [key for key, i in menu.items() if i != REF and key not in feedback]
+    remaining = [key for key, i in menu.items() if i != item["start"] and key not in feedback]
     lines = [item["prefix"], "New target trials in order:"]
     lines.extend(f"{label} {values(m)}" for label, m in feedback.items())
     lines.append(f"Trial {len(feedback) + 1} of {budget}. Allowed letters: " + " ".join(remaining))
@@ -129,7 +137,7 @@ def decode(item, feedback, reply, expected):
             label = match.group(1)
     if reply["finish"] != "stop" or label not in item["menu"]:
         return None, "invalid_choice"
-    if label in feedback or item["menu"][label] == REF:
+    if label in feedback or item["menu"][label] == item["start"]:
         return None, "repeat"
     return label, None
 

@@ -20,15 +20,20 @@ from memory.store import sync
 from memory.trials import ArchivedTrial, Trial, record_trial
 
 from . import services
+from .dataset import read_stage
 from .protocol import (
     BLOCKS,
     GRID,
     METRICS,
     OBJECTIVE,
+    TRAIN,
+    TRANSITIONS,
     block_seeds,
     config_id,
     jobs,
+    starting_configs,
     trial_digest,
+    workloads,
 )
 
 FIELDS = ["linux.cgroup.cpu." + x for x in ("max", "weight", "stat", "pressure")]
@@ -113,6 +118,15 @@ def counters(ctx, group):
 
 def run(args):
     out = args.output.resolve()
+    starts = None
+    if args.mode == "profile":
+        folder = out.parent / "sources"
+        source_env = json.loads((folder / "environment.json").read_text())
+        tables, actual = read_stage(folder, TRAIN, "sources", args.service, BLOCKS["sources"])
+        if source_env["trials"] != actual or source_env["cap"] != args.cap:
+            raise ValueError("profile requires the matching source archive")
+        starts = starting_configs(tables)
+        previous = {w: (rate, burst) for w, rate, burst in workloads("sources", args.cap)}
     out.mkdir()
     driver, fg, bg = cpu_groups()
     sample = collection.prepare(*FIELDS, sources=("cgroup",), cgroups=(fg, bg), discovery="off")
@@ -202,11 +216,17 @@ def run(args):
         server, sock = services.start(args.service, args.binary, tmp, lambda *cmd: spawn(fg, *cmd))
         worker = spawn(bg, args.load, "background", counter)
         results = stack.enter_context((out / "rows.jsonl").open("x"))
-        for b, name, rate, burst, i in jobs(args.mode, args.cap, args.seed):
+        for b, name, rate, burst, i in jobs(args.mode, args.cap, args.seed, starts=starts):
             _, seed = block_seeds(args.seed, b)
             readback = configure(i)
 
-            cmd = (args.load, args.service, sock, counter, str(rate), str(burst), str(seed))
+            driver_args = (args.load, args.service, sock, counter)
+            if starts is not None:
+                # Recreate the previous traffic at its winner before changing only traffic.
+                prior = TRANSITIONS[name][0]
+                old_rate, old_burst = previous[prior]
+                command(*driver_args, str(old_rate), str(old_burst), str(seed), str(args.seconds))
+            cmd = (*driver_args, str(rate), str(burst), str(seed))
             if args.warm:
                 command(*cmd, str(args.warm))
             time.sleep(0.05 + random.Random(seed).random() * 0.1)
@@ -232,6 +252,8 @@ def run(args):
                 steal_ticks=stolen,
                 **y,
             )
+            if starts is not None:
+                row["predecessor"] = prior
             for g in (fg, bg):
                 old, new = (counters(c, g) for c in (pre, post))
                 row[g.name] = {k: v - old[k] for k, v in new.items()}
@@ -270,16 +292,14 @@ if __name__ == "__main__":
     p.add_argument("--seconds", type=int, default=4)
     p.add_argument("--seed", type=int, required=True)
     args = p.parse_args()
-    args.binary = args.binary.resolve(strict=True)
+    # Some packages select the service by argv[0], even when it is a symlink.
+    args.binary = args.binary.absolute()
     args.load = args.load.resolve(strict=True)
     if not 1 <= args.seconds <= 60 or not 0 <= args.warm <= 60:
         p.error("load requires 1–60 seconds and 0–60 seconds of warmup")
     if args.mode != "ladder" and (
         not args.cap
-        or any(
-            not 5 <= rate <= 1_000_000 or rate % 5
-            for _, _, rate, _, _ in jobs(args.mode, args.cap, args.seed)
-        )
+        or any(not 5 <= rate <= 1_000_000 or rate % 5 for _, rate, _ in workloads(args.mode, args.cap))
     ):
         p.error("choose --cap yielding valid GET rates (multiples of 5 up to 1000000)")
     run(args)

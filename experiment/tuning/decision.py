@@ -92,6 +92,7 @@ def trajectory(path, item, table, budget, request, client=None):
         "task": item["task"],
         "mode": item["mode"],
         "seed": item["seed"],
+        "start": item["start"],
         "choices": choices,
         "error": failure,
         "attempts": count,
@@ -122,7 +123,7 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("--round", default="study")
     parser.add_argument("--output", type=Path, help="new score directory (default: <round>-scores)")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23, 37])
+    parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23])
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--modes", choices=MODES, nargs="+", default=list(DEFAULT_MODES))
     parser.add_argument("--budget", type=int, default=4)
@@ -180,12 +181,15 @@ def main():
     if client is not None:
         return
     for task in tasks:
-        for mode, order in baselines(sources, features(profiles[task])).items():
+        (start,) = profiles[task]
+        orders = baselines(sources, features(profiles[task]), start=start, candidate=candidates.get(task))
+        for mode, order in orders.items():
             paths.append(
                 {
                     "task": task,
                     "mode": mode,
                     "seed": None,
+                    "start": start,
                     "choices": order[: args.budget],
                     "attempts": 0,
                     "errors": [],

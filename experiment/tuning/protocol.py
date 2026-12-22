@@ -9,12 +9,19 @@ from dataclasses import asdict
 GRID = list(itertools.product([10, 50, 100], [50, 100, 200, 400]))
 REF = GRID.index((50, 100))
 TRAIN = ("R1", "R2", "R3", "R4")
-TEST = ("R15", "R16")
+# Each source is the immediately preceding workload for exactly one transition.
+TRANSITIONS = {
+    "R17": ("R1", 68, 1),
+    "R18": ("R2", 68, 0),
+    "R19": ("R3", 74, 1),
+    "R20": ("R4", 74, 0),
+}
+TEST = tuple(TRANSITIONS)
 BLOCKS = {"sources": (1, 2, 3), "profile": (0,), "matrix": (1, 2, 3, 4, 5), "validation": (1, 2, 3, 4, 5)}
 
 CANDIDATE_MODES = ("relative", "absolute", "masked")
-DEFAULT_MODES = (*CANDIDATE_MODES, "winner")
-MODES = (*DEFAULT_MODES, "top2", "full")
+DEFAULT_MODES = ("masked", "winner", "placebo")
+MODES = (*DEFAULT_MODES, "relative", "absolute", "top2", "full")
 
 OBJECTIVE = "min-p99-ms.ontime100ms-ge99.batch-p05-ge3500"
 METRICS = ("p99_ms", "ontime_pct", "batch_p05", "throttled_pct", "pressure_pct")
@@ -38,22 +45,38 @@ def block_seeds(seed, block):
     return seed + block, seed + 137 * block
 
 
-def jobs(mode, cap, seed):
+def workloads(stage, cap):
+    if stage == "sources":
+        return [(w, cap * (50, 80)[i // 2] // 100, i % 2) for i, w in enumerate(TRAIN)]
+    return [(w, cap * pct // 100, burst) for w, (_, pct, burst) in TRANSITIONS.items()]
+
+
+def starting_configs(sources):
+    """Use only the predecessor's feasible measurements to choose the deployed setting."""
+    starts = {}
+    for task, (prior, _, _) in TRANSITIONS.items():
+        table = sources[prior]
+        best = min(table, key=lambda i: (rank(table[i].metrics), i))
+        if rank(table[best].metrics)[0]:
+            raise ValueError(f"no feasible predecessor for {task}")
+        starts[task] = best
+    return starts
+
+
+def jobs(mode, cap, seed, *, starts=None):
     if mode == "ladder":
         for rate in range(10000, 540001, 10000):
             yield 0, "C", rate, 0, REF
         return
-    # Sources and targets are collected separately. A test workload never joins the archive of sources.
-    if mode == "sources":
-        workloads = [(w, cap * (50, 80)[i // 2] // 100, i % 2) for i, w in enumerate(TRAIN)]
-    else:
-        workloads = [(w, cap * permille // 1000, 1) for w, permille in zip(TEST, (625, 725), strict=True)]
+    traffic = workloads(mode, cap)
     if mode == "profile":
-        for workload in workloads:
-            yield 0, *workload, REF
+        if not starts or starts.keys() != TRANSITIONS.keys():
+            raise ValueError("profile requires the deployed setting of each predecessor")
+        for w, rate, burst in traffic:
+            yield 0, w, rate, burst, starts[w]
         return
     for b in BLOCKS[mode]:
-        block = [(*w, i) for w in workloads for i in range(len(GRID))]
+        block = [(*w, i) for w in traffic for i in range(len(GRID))]
         order_seed, _ = block_seeds(seed, b)
         random.Random(order_seed).shuffle(block)
         for item in block:
