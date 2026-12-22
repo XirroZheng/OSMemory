@@ -89,16 +89,16 @@ measure_stage validation --cap "$CAP" --seed 95003
 
 ~~~bash
 ROUND=study-01
-EXPECTED_MODEL=gpt-6-luna
+EXPECTED_MODEL=deepseek-flash
 "$PYTHON" -B -m experiment.tuning.decision inspect "$D" --round "$ROUND"
-"$PYTHON" -B -m experiment.tuning.decision infer "$D" --round "$ROUND" --profile main \
-    --expected-model "$EXPECTED_MODEL" --effort low --stream --workers 4 --timeout 90
+"$PYTHON" -B -m experiment.tuning.decision infer "$D" --round "$ROUND" \
+    --expected-model "$EXPECTED_MODEL" --stream --workers 4 --timeout 90
 "$PYTHON" -B -m experiment.tuning.decision score "$D" --round "$ROUND"
 ~~~
 
 每次决策都从一个新请求开始。所有组、步骤和重试显式发送同一句中性指令 `Follow the user's instructions exactly.`，减少服务商默认指令带来的不确定性。用户消息仅含本组冻结提示和这条轨迹已完成的反馈，无工具或服务端会话引用。计划冻结指令原文、协议、端点摘要、请求模型、预期模型、推理强度、流式开关、并发与重试策略。更换指令、通道或模型需新开轮次，旧轮次仍可离线评分。
 
-`--profile` 选择本机配置，`--expected-model` 只校验返回的模型名，要求完全匹配。只接受单一合法字母或唯一的末行 `FINAL=X`。每一步首次调用失败、响应无法解析、模型名不符或选择无效时，使用完全相同的提示重试一次。两次都不成功则停止该轨迹。重试本身不增加探索次数，两次请求都保留在日志中。超时限制单次网络等待。推理前冻结计划，单进程写日志。中断后同命令可恢复，未写盘的在途请求可能已经计费。离线评分按提示摘要、数据摘要和原始应答验证反馈链。
+默认使用 ECS 上的 `main` 配置和其中的推理强度。`--expected-model` 要求返回名完全匹配，无法锁定滚动别名背后的版本。若服务商升级模型，另开轮次。只接受单一合法字母或唯一的末行 `FINAL=X`。每一步首次调用失败、响应无法解析、模型名不符或选择无效时，使用完全相同的提示重试一次。两次都不成功则停止该轨迹。重试本身不增加探索次数，两次请求都保留在日志中。超时限制单次网络等待。推理前冻结计划，单进程写日志。中断后同命令可恢复，未写盘的在途请求可能已经计费。离线评分按提示摘要、数据摘要和原始应答验证反馈链。
 
 ## 输出
 
