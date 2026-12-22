@@ -13,6 +13,7 @@ from .protocol import DEFAULT_MODES, GRID, MODES, digest
 from .scoring import baselines, export_evidence, report, shared_candidates, threshold
 from .search import ask, decode, next_prompt, plan
 
+INSTRUCTIONS = "Follow the user's instructions exactly."
 MAX_ATTEMPTS = 2
 RETRY_POLICY = {"max_retries": MAX_ATTEMPTS - 1, "retry_on": "any_failed_decision"}
 
@@ -167,6 +168,7 @@ def main():
             "endpoint_sha256": client.endpoint_sha256,
             "model": client.model,
             "expected_model": args.expected_model,
+            "instructions": INSTRUCTIONS,
             "stream": args.stream,
             "reasoning_effort": client.reasoning_effort,
             "timeout": args.timeout,

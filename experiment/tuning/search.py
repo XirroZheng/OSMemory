@@ -139,7 +139,9 @@ def ask(client, prompt, request):
     started = datetime.now(UTC).isoformat()
     start = time.monotonic()
     try:
-        reply = client.complete_text(prompt, timeout=request["timeout"], stream=request["stream"])
+        reply = client.complete_text(
+            prompt, instructions=request["instructions"], timeout=request["timeout"], stream=request["stream"]
+        )
     except ModelError as exc:
         reply = {"error": str(exc), "status": exc.status}
     return dict(reply, started=started, seconds=round(time.monotonic() - start, 3))

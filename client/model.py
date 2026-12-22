@@ -34,9 +34,9 @@ class Model(ABC):
     ) -> Turn:
         """History contains (previous Turn, ordered tool outputs) pairs from this question."""
 
-    def complete_text(self, prompt, *, timeout, stream=False, on_text=None):
-        """A single independent decision. No tool definitions, instructions or prior turns."""
-        turn = self.turn(prompt, timeout=timeout, stream=stream, on_text=on_text)
+    def complete_text(self, prompt, *, timeout, instructions=None, stream=False, on_text=None):
+        """A single independent decision without tools or prior turns."""
+        turn = self.turn(prompt, timeout=timeout, instructions=instructions, stream=stream, on_text=on_text)
         if turn.calls or not turn.text.strip():
             raise ModelError("invalid_response")
         return {"model": turn.model, "raw": turn.text, "finish": "stop", "usage": turn.usage}

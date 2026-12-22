@@ -154,7 +154,13 @@ class BlindTest(TestCase):
             self.data
         )
         self.item = plan(self.service, "R15", 11, "full", self.sources, self.profiles["R15"])
-        self.request = {"expected_model": "version", "timeout": 4, "stream": True, **decision.RETRY_POLICY}
+        self.request = {
+            "expected_model": "version",
+            "instructions": decision.INSTRUCTIONS,
+            "timeout": 4,
+            "stream": True,
+            **decision.RETRY_POLICY,
+        }
 
     def test_cross_service_data_is_rejected(self):
         file = self.data / "sources" / "environment.json"
@@ -409,6 +415,7 @@ class BlindTest(TestCase):
             barrier.wait()
             self.assertFalse(request["store"])
             self.assertTrue(request["stream"])
+            self.assertEqual(request["instructions"], decision.INSTRUCTIONS)
             self.assertFalse({"previous_response_id", "conversation", "tools"} & request.keys())
             [message] = request["input"]
             self.assertEqual(set(message), {"role", "content"})
@@ -443,6 +450,15 @@ class BlindTest(TestCase):
             args = {"dataset": self.dataset, "budget": 4, "request": self.request, "items": [self.item]}
             with self.assertRaises(ValueError):
                 freeze(folder, **{**args, key: value})
+
+    def test_previous_round_can_be_scored_but_not_extended_with_new_instructions(self):
+        folder = self.data / "previous"
+        previous = self.request.copy()
+        del previous["instructions"]
+        freeze(folder, self.dataset, [self.item], 4, previous)
+        self.assertEqual(freeze(folder, self.dataset, [self.item], 4, None), previous)
+        with self.assertRaisesRegex(ValueError, "transport changed"):
+            freeze(folder, self.dataset, [self.item], 4, self.request)
 
     def test_score_rejects_other_retry_policies(self):
         folder = self.data / "experiment"
@@ -545,6 +561,11 @@ class BlindTest(TestCase):
                 decision.main()
                 decision.main()
                 profile.assert_called_with("lab", reasoning_effort="low")
+                self.assertTrue(decision.INSTRUCTIONS.strip())
+                with patch.object(decision, "INSTRUCTIONS", "changed"), self.assertRaisesRegex(
+                    ValueError, "transport changed"
+                ):
+                    decision.main()
                 for field in ("model", "protocol", "endpoint_sha256", "reasoning_effort"):
                     with (
                         self.subTest(field=field),

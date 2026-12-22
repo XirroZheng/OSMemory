@@ -18,7 +18,7 @@ python3 -B -m client.configure main --url 'https://YOUR-HOST/v1/responses' \
 
 ## 会话边界
 
-- 单步调优调用 `model.complete_text(prompt, timeout=90, stream=True)`。每次只发送一个用户输入，不发工具。不同轨迹可并发使用同一无状态客户端。调用方决定本轮附带哪些历史。
+- 单步调优调用 `model.complete_text(prompt, instructions=instructions, timeout=90, stream=True)`。每次发送[实验计划](../experiment/tuning/README.md)冻结的公共指令和一个用户输入，不发工具。不同轨迹可并发使用同一无状态客户端。调用方决定本轮附带哪些历史。
 - 每次 `ask` 独立管理工具调用 ID、启动标识别名和历史。只为同一问题保留上轮有序输出项，包含不透明推理项、消息、函数调用及对应结果。每次发送 `store=false`，不依赖 `previous_response_id` 或持久会话。服务端实际留存规则由服务商决定。
 - 传 `stream=True, on_text=回调` 可预览正文增量。完整终态才用于决策与工具执行。流中断、模型标识中途改变、重复调用 ID 或未授权工具不会产生有效答案。可用 `expected_model` 校验每轮返回的模型名。第三方网关返回的标识无法独立证明后端身份。
 - 新适配器实现 `Model.turn` 并返回 `Turn`。工具为 `ToolCall(id, name, arguments)`，参数是 JSON 字符串。`history` 仅包含该问题内的 `(Turn, 有序工具结果)`，适配器可在 `Turn.continuation` 保留续接所需的信息。不要在模型对象上保存会话状态。见[替代模型与隔离测试](test_model.py)。
