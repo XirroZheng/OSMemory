@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
     else return 2;
     int rate = atoi(argv[4]), burst = atoi(argv[5]), secs = atoi(argv[7]);
     unsigned seed = strtoul(argv[6], NULL, 10);
-    if (rate < 5 || rate > 1000000 || rate % 5 || secs < 1 || secs > 60) return 2;
+    if (burst < 0 || burst > 2 || rate < 5 || rate > 1000000 || rate % 5 || secs < 1 || secs > 60) return 2;
     volatile uint64_t *work = counter(argv[3]);
     int n = rate * secs, cycle = rate / 5;
     size_t req_len = strlen(proto->request) + (proto == &nginx ? 0 : 7);
@@ -122,7 +122,9 @@ int main(int argc, char **argv) {
         if (proto == &nginx) memcpy(request, proto->request, req_len);
         else snprintf(request, req_len+1, "%s%05u\r\n", proto->request, rand_r(&seed)%100000);
         double u = (i%cycle)/(double)cycle;
-        if (burst) u = u < .6 ? u/3 : .2+(u-.6)*2;
+        // Invert each arrival CDF over the same 200 ms period and request count.
+        if (burst == 1) u = u < .6 ? u/3 : .2+(u-.6)*2;
+        if (burst == 2) u = u < .5 ? u/2 : .25+(u-.5)*1.5;
         plan[i] = (i/cycle)*200000000LL + (int64_t)(u*200000000);
     }
     int fd = socket(AF_UNIX,SOCK_STREAM,0);

@@ -6,22 +6,30 @@ import json
 import random
 from dataclasses import asdict
 
-GRID = list(itertools.product([10, 50, 100], [50, 100, 200, 400]))
-REF = GRID.index((50, 100))
-TRAIN = ("R1", "R2", "R3", "R4")
-# Each source is the immediately preceding workload for exactly one transition.
+# Period in ms, CPU weight, quota as a percentage of one logical CPU.
+GRID = list(itertools.product((10, 50, 100), (50, 100, 200, 400), (50, 60, 70)))
+REF = GRID.index((50, 100, 60))
+PATTERNS = ("steady", "burst", "pulse")
+SOURCES = {
+    "R1": (50, 0), "R2": (50, 1), "R3": (50, 2),
+    "R4": (80, 0), "R5": (80, 1), "R6": (80, 2),
+}
+TRAIN = tuple(SOURCES)
+# Predecessor, percent of calibrated capacity, arrival pattern.
 TRANSITIONS = {
-    "R17": ("R1", 68, 1),
-    "R18": ("R2", 68, 0),
-    "R19": ("R3", 74, 1),
-    "R20": ("R4", 74, 0),
+    "R21": ("R5", 48, 0),
+    "R22": ("R6", 54, 1),
+    "R23": ("R1", 58, 2),
+    "R24": ("R2", 62, 0),
+    "R25": ("R3", 68, 1),
+    "R26": ("R4", 72, 2),
+    "R27": ("R5", 76, 0),
+    "R28": ("R1", 82, 1),
 }
 TEST = tuple(TRANSITIONS)
 BLOCKS = {"sources": (1, 2, 3), "profile": (0,), "matrix": (1, 2, 3, 4, 5), "validation": (1, 2, 3, 4, 5)}
 
-CANDIDATE_MODES = ("relative", "absolute", "masked")
-DEFAULT_MODES = ("masked", "winner", "placebo")
-MODES = (*DEFAULT_MODES, "relative", "absolute", "top2", "full")
+DEFAULT_MODES = MODES = ("current", "winner", "top2", "delta", "state", "full")
 
 OBJECTIVE = "min-p99-ms.ontime100ms-ge99.batch-p05-ge3500"
 METRICS = ("p99_ms", "ontime_pct", "batch_p05", "throttled_pct", "pressure_pct")
@@ -29,9 +37,9 @@ METRICS = ("p99_ms", "ontime_pct", "batch_p05", "throttled_pct", "pressure_pct")
 
 def config_id(settings):
     quota, period = map(int, settings["cpu.max"].split())
-    if period % 1000 or quota * 5 != period * 3:
+    if period <= 0 or period % 1000 or quota * 100 % period:
         raise ValueError("unexpected foreground quota")
-    return GRID.index((period // 1000, int(settings["cpu.weight"])))
+    return GRID.index((period // 1000, int(settings["cpu.weight"]), quota * 100 // period))
 
 
 def rank(metrics):
@@ -47,7 +55,7 @@ def block_seeds(seed, block):
 
 def workloads(stage, cap):
     if stage == "sources":
-        return [(w, cap * (50, 80)[i // 2] // 100, i % 2) for i, w in enumerate(TRAIN)]
+        return [(w, cap * pct // 100, burst) for w, (pct, burst) in SOURCES.items()]
     return [(w, cap * pct // 100, burst) for w, (_, pct, burst) in TRANSITIONS.items()]
 
 

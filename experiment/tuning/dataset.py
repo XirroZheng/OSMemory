@@ -10,6 +10,7 @@ from .protocol import (
     GRID,
     METRICS,
     OBJECTIVE,
+    PATTERNS,
     TEST,
     TRAIN,
     block_seeds,
@@ -48,7 +49,7 @@ def check_records(group, service, stage, specs, seen):
         f = features(table)
         if (
             f.get("service", service) != service
-            or f["burst"] not in (0, 1)
+            or f["burst"] not in range(len(PATTERNS))
             or f["rate"] <= 0
             or (specs is not None and specs[w] != f)
         ):

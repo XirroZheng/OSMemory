@@ -141,10 +141,10 @@ def run(args):
         return int(Path("/proc/stat").read_text().splitlines()[0].split()[8])
 
     def configure(i):
-        ms, weight = GRID[i]
+        ms, weight, quota_pct = GRID[i]
         readback = {}
         for file, value in {
-            "cpu.max": f"{600 * ms} {1000 * ms}",
+            "cpu.max": f"{10 * quota_pct * ms} {1000 * ms}",
             "cpu.weight": str(weight),
         }.items():
             (fg / file).write_text(value)

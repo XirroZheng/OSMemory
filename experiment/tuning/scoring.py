@@ -6,10 +6,10 @@ from math import comb
 from statistics import mean
 
 from .dataset import features
-from .protocol import CANDIDATE_MODES, GRID, METRICS, rank
+from .protocol import GRID, METRICS, rank
 
 
-def baselines(sources, profile, *, start, candidate=None):
+def baselines(sources, profile, *, start):
     """Rank untried settings using only source evidence and the known target load."""
 
     def distance(w):
@@ -19,15 +19,10 @@ def baselines(sources, profile, *, start, candidate=None):
     orders = {w: sorted(table, key=lambda i: (rank(table[i].metrics), i)) for w, table in sources.items()}
     nearest = orders[min(sources, key=distance)]
     consensus = sorted(nearest, key=lambda i: (sum(order.index(i) for order in orders.values()), i))
-    result = {
+    return {
         "nearest": [i for i in nearest if i != start],
         "mean_rank": [i for i in consensus if i != start],
     }
-    if candidate is not None:
-        if candidate not in result["nearest"]:
-            raise ValueError("expected an untried candidate")
-        result["candidate_first"] = [candidate, *(i for i in result["nearest"] if i != candidate)]
-    return result
 
 
 def threshold(table, tolerance):
@@ -164,10 +159,10 @@ def compare(rows, method, control, budget):
     }
 
 
-def write_csv(service, path, rows):
+def write_csv(service, path, rows, *, fields=None):
     rows = [{"service": service} | row for row in rows]
     with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(f, fieldnames=fields or list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
@@ -200,6 +195,7 @@ def export_evidence(service, folder, sources, profiles, tables, heldout, items, 
                         config=i,
                         period_ms=GRID[i][0],
                         weight=GRID[i][1],
+                        quota_pct=GRID[i][2],
                         ever_won=int(i in winners),
                         feasible=int(rank(row.metrics)[0] == 0),
                         **{key: row.metrics[key] for key in METRICS},
@@ -215,12 +211,14 @@ def export_evidence(service, folder, sources, profiles, tables, heldout, items, 
             "source": row["source"],
             "config": row["config"],
             "winner": int(row["winner"]),
-            "hidden": int(row["hidden"]),
         }
         for item in items
         for row in item["evidence"]
     ]
-    write_csv(service, folder / "history.csv", history)
+    write_csv(
+        service, folder / "history.csv", history,
+        fields=("service", "task", "seed", "mode", "source", "config", "winner"),
+    )
     menus = {}
     for item in items:
         key = item["task"], item["seed"]
@@ -255,6 +253,7 @@ def export_evidence(service, folder, sources, profiles, tables, heldout, items, 
                     "config": i,
                     "period_ms": GRID[i][0],
                     "weight": GRID[i][1],
+                    "quota_pct": GRID[i][2],
                     "ever_won": int(i in winners),
                     "p99_ms": ms,
                     "ontime_pct": metrics["ontime_pct"],
@@ -279,39 +278,7 @@ def search_usage(path, result, budget):
     return {"first_try_cost": first_cost, "stop_tokens": stop}
 
 
-def shared_candidates(items):
-    """Identify the nonwinner from displayed evidence alone, including for Winner comparisons."""
-    candidates = {}
-    for arm in items:
-        if arm["mode"] not in CANDIDATE_MODES:
-            continue
-        task = arm["task"]
-        extra = {r["config"] for r in arm["evidence"] if not r["winner"]}
-        candidate = next(iter(extra), None)
-        if len(extra) > 1 or candidates.setdefault(task, candidate) != candidate:
-            raise ValueError("expected the same candidate or no candidate for each target")
-    return candidates
-
-
-def candidate_stats(candidate, table, choices, result):
-    """Separate exposure at any step from exposure before the offline stop."""
-    step = good = tried = None
-    if candidate is not None:
-        deficit, latency = rank(table[candidate].metrics)
-        good = int(not deficit and latency <= result["limit_ms"])
-        if candidate in choices:
-            step = choices.index(candidate) + 1
-        if step is not None or result["cost"] is not None:
-            tried = int(step is not None and (result["first"] is None or step <= result["first"]))
-    return {
-        "candidate": candidate,
-        "candidate_good": good,
-        "candidate_first": step,
-        "candidate_by_stop": tried,
-    }
-
-
-def report(service, root, tables, paths, budget, tolerance, candidates, arms):
+def report(service, root, tables, paths, budget, tolerance, arms):
     rows, starts = [], {}
     for path in paths:
         task, start = path["task"], path["start"]
@@ -319,8 +286,7 @@ def report(service, root, tables, paths, budget, tolerance, candidates, arms):
             raise ValueError("different starting configurations within a target")
         table = tables[task]
         result = evaluate(table, path["choices"], budget, tolerance, start=start)
-        extra = candidate_stats(candidates.get(task), table, path["choices"], result)
-        rows.append({**path, **result, **search_usage(path, result, budget), **extra})
+        rows.append({**path, **result, **search_usage(path, result, budget)})
     # Keep the expectation separate from the outcomes of actual paths.
     for task, table in tables.items():
         rows.append(

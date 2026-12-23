@@ -10,7 +10,7 @@ from client import load_model
 
 from .dataset import features, load
 from .protocol import DEFAULT_MODES, GRID, MODES, digest
-from .scoring import baselines, export_evidence, report, shared_candidates, threshold
+from .scoring import baselines, export_evidence, report, threshold
 from .search import ask, decode, next_prompt, plan
 
 INSTRUCTIONS = "Follow the user's instructions exactly."
@@ -123,7 +123,7 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("--round", default="study")
     parser.add_argument("--output", type=Path, help="new score directory (default: <round>-scores)")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23])
+    parser.add_argument("--seeds", type=int, nargs="+", default=[11, 23, 37])
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--modes", choices=MODES, nargs="+", default=list(DEFAULT_MODES))
     parser.add_argument("--budget", type=int, default=4)
@@ -148,7 +148,6 @@ def main():
     if not 0 < args.budget < len(GRID) or min(args.timeout, args.workers) <= 0:
         parser.error("invalid budget, timeout or worker count")
     items = list(plans(service, sources, profiles, tasks, args.modes, args.seeds))
-    candidates = shared_candidates(items)
     tables = {w: targets[w] for w in tasks}
     heldout = {w: validation[w] for w in tasks if w in validation}
     for table in (*tables.values(), *heldout.values()):
@@ -182,7 +181,7 @@ def main():
         return
     for task in tasks:
         (start,) = profiles[task]
-        orders = baselines(sources, features(profiles[task]), start=start, candidate=candidates.get(task))
+        orders = baselines(sources, features(profiles[task]), start=start)
         for mode, order in orders.items():
             paths.append(
                 {
@@ -213,7 +212,7 @@ def main():
             root = output / stage / f"within-{round(tolerance * 100)}pct"
             root.mkdir(parents=True)
             print(stage, tolerance)
-            for row in report(service, root, grid, cohort, args.budget, tolerance, candidates, args.modes):
+            for row in report(service, root, grid, cohort, args.budget, tolerance, args.modes):
                 print(row)
 
 

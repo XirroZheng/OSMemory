@@ -6,7 +6,7 @@ from unittest import TestCase
 
 from memory.trials import ArchivedTrial, Trial
 
-from .tuning import Evidence, aggregate, select, select_shift
+from .tuning import Evidence, aggregate, select
 
 
 def sample(block, latency, throughput):
@@ -99,81 +99,3 @@ class SelectionTests(TestCase):
         for limit in (True, 0, -1, 1.5):
             with self.assertRaises(ValueError):
                 choose(tables, ["A"], limit=limit)
-
-
-class ShiftTests(TestCase):
-    def setUp(self):
-        self.tables = {
-            "A": table({0: 1, 1: 2, 2: 3, 3: 4}),
-            "B": table({0: 4, 1: 3, 2: 1, 3: 2}),
-            "C": table({0: 1, 1: 2, 2: 3, 3: 4}),
-            "D": table({0: 3, 1: 4, 2: 1, 3: 2}),
-        }
-        self.pairs = [("A", "B"), ("C", "D")]
-        self.order = choose(self.tables, ["D", "A", "C", "B"], limit=4)
-
-    def test_winners_excluded_and_direction_matters(self):
-        for pairs, extra in ((self.pairs, 3), ([(b, a) for a, b in self.pairs], 1)):
-            result = select_shift(self.order, pairs=pairs, feasible=lambda m: True)
-            self.assertEqual(list(result), list(self.order))
-            for name, source in result.items():
-                self.assertEqual(list(source.rows), [self.order[name].winner, extra])
-                self.assertIs(source.rows[extra], self.tables[name][extra])
-
-    def test_exclude_previously_tried_candidate_without_changing_ranks(self):
-        result = select_shift(self.order, pairs=self.pairs, feasible=lambda m: True, exclude={3})
-        for source in result.values():
-            self.assertEqual(set(source.rows), {source.winner, 1})
-
-    def test_reject_infeasible_candidate_and_broken_pairing(self):
-        self.tables["A"][3].metrics["bad"] = True
-        result = select_shift(self.order, pairs=self.pairs, feasible=lambda m: not m.get("bad"))
-        self.assertTrue(all(3 not in source.rows for source in result.values()))
-        for pairs in ([], [("A", "B")], [("A", "B"), ("B", "C")]):
-            with self.assertRaisesRegex(ValueError, "pair"):
-                select_shift(self.order, pairs=pairs, feasible=lambda m: True)
-
-    def test_alternative_excludes_best_gain_winners_infeasible_and_start(self):
-        tables = {
-            "A": table({9: 1, 5: 2, 3: 3, 7: 4, 8: 5, 6: 6, 4: 7}),
-            "B": table({5: 1, 4: 2, 6: 3, 8: 4, 7: 5, 3: 6, 9: 7}),
-        }
-        tables["B"][6].metrics["bad"] = True
-
-        def choose_other(keys):
-            self.assertEqual(keys, [3, 7])
-            return keys[-1]
-
-        for order in (["A", "B"], ["B", "A"]):
-            ranked = choose(tables, order, limit=7)
-            options = {"pairs": [("A", "B")], "feasible": lambda m: not m.get("bad"), "exclude": {8}}
-            selected = select_shift(ranked, **options)
-            control = select_shift(ranked, choose_alternative=choose_other, **options)
-            for w, source in ranked.items():
-                self.assertEqual(list(selected[w].rows), [source.winner, 4])
-                self.assertEqual(list(control[w].rows), [source.winner, 7])
-                self.assertIs(control[w].rows[7], tables[w][7])
-            with self.assertRaisesRegex(ValueError, "alternative"):
-                select_shift(ranked, choose_alternative=lambda keys: 4, **options)
-
-    def test_empty_pool_returns_only_winners(self):
-        def unexpected(keys):
-            self.fail("cannot choose from an empty pool")
-
-        for selected in (
-            select_shift(self.order, pairs=self.pairs, feasible=lambda m: False),
-            select_shift(
-                self.order,
-                pairs=self.pairs,
-                feasible=lambda m: True,
-                exclude={3},
-                choose_alternative=unexpected,
-            ),
-        ):
-            for w, source in selected.items():
-                self.assertEqual(list(source.rows), [self.order[w].winner])
-
-    def test_equal_gain_uses_config_id(self):
-        tables = {w: table({1: 3, 2: 2, 0: 1}) for w in ("A", "B")}
-        selected = select_shift(choose(tables, tables, limit=3), pairs=[("A", "B")], feasible=lambda m: True)
-        self.assertEqual(list(selected["A"].rows), [0, 1])
