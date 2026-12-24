@@ -59,10 +59,10 @@ def workloads(stage, cap):
     return [(w, cap * pct // 100, burst) for w, (_, pct, burst) in TRANSITIONS.items()]
 
 
-def starting_configs(sources):
+def starting_configs(sources, transitions=TRANSITIONS):
     """Use only the predecessor's feasible measurements to choose the deployed setting."""
     starts = {}
-    for task, (prior, _, _) in TRANSITIONS.items():
+    for task, (prior, _, _) in transitions.items():
         table = sources[prior]
         best = min(table, key=lambda i: (rank(table[i].metrics), i))
         if rank(table[best].metrics)[0]:

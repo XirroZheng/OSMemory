@@ -4,7 +4,7 @@
 
 比较采用新窗口的真实部署结果。下文“平”包括满足约束且较大 p99 不超过较小值的 1.05 倍。五次复测取各指标中位数。胜平负按场景等权，前一组相对后一组。24 个切换共用三套来源历史，只做描述性比较。
 
-[实验协议与复核命令](ONLINE.md)
+[v3.0 实验协议与复核命令](https://github.com/XirroZheng/OSMemory/blob/v3.0/experiment/tuning/ONLINE.md)
 
 ## 1　为什么改实验
 

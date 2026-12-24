@@ -75,6 +75,14 @@ def _top(table, rank, limit):
     return SourceSelection(order[0], {k: table[k] for k in order[:limit]})
 
 
+def restrict_candidates(table, candidates, *, rank) -> SourceSelection:
+    """Rank a source only over the exact set of eligible deployment candidates."""
+    keys = tuple(candidates)
+    if not keys or len(set(keys)) != len(keys) or any(k not in table for k in keys):
+        raise ValueError("expected distinct candidates present in the source")
+    return _top({k: table[k] for k in keys}, rank, len(keys))
+
+
 def matched_sources(sources, *, service, rate, burst, rank):
     """Match service and arrival pattern before ranking any configuration."""
     distances = {}

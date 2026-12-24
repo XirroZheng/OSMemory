@@ -1,4 +1,4 @@
-"""Real, matched, four-trial searches. No target table exists at decision time."""
+"""One live four-step search, then independent deployments with different source evidence."""
 
 import argparse
 import json
@@ -9,7 +9,7 @@ from pathlib import Path
 from client import load_model
 from interface.tuning import render_history, render_trials
 from memory import MemoryReader
-from retrieval.tuning import matched_sources
+from retrieval.tuning import matched_sources, restrict_candidates
 
 from .dataset import features, read_stage
 from .measure import live
@@ -18,19 +18,28 @@ from .protocol import (
     GRID,
     OBJECTIVE,
     PATTERNS,
-    TEST,
     TRAIN,
-    TRANSITIONS,
     config_id,
     digest,
     rank,
     starting_configs,
     workloads,
 )
-from .search import ask, decode, describe, values
+from .search import ask, decode, describe, performance, values
 from .services import SERVICES
 
-ARMS = ("current", "near", "far")
+# Predecessor, percent of capacity, arrival pattern. Held out from the offline study.
+SWITCHES = {
+    "R31": ("R5", 56, 0),
+    "R32": ("R6", 56, 1),
+    "R33": ("R4", 56, 2),
+    "R34": ("R2", 74, 0),
+    "R35": ("R3", 74, 1),
+    "R36": ("R1", 74, 2),
+}
+TEST = tuple(SWITCHES)
+ARMS = ("current", "near", "median", "repeat")
+NO_HISTORY = ("", [])
 STEPS = 4
 BLOCK_IDS = (1, 2, 3, 4, 5)
 INSTRUCTIONS = "Use only the supplied evidence. Return exactly one allowed label in the requested format."
@@ -60,19 +69,39 @@ def read(root, service, task):
     return sorted(samples, key=lambda s: s.trial.block)
 
 
-def conditions(sources, service, task, cap, seed):
-    rate, burst = {w: (r, b) for w, r, b in workloads("profile", cap)}[task]
-    matches = matched_sources(sources, service=service, rate=rate, burst=burst, rank=rank)
-    order = list(range(len(GRID)))
-    random.Random(seed).shuffle(order)
-    labels = {i: f"A{j:02d}" for j, i in enumerate(order, 1)}
-    past = {"current": ("", [])}
-    for arm, selected in matches.items():
+def displayed_rank(metrics):
+    latency, ontime, batch = map(float, performance(metrics))
+    return rank({"p99_ms": latency, "ontime_pct": ontime, "batch_p05": batch})
+
+
+def histories(sources, service, rate, burst, labels, candidates):
+    """The two candidate histories differ only in whether per-block p99 is visible."""
+    near = matched_sources(sources, service=service, rate=rate, burst=burst, rank=rank)["near"]
+    (name,) = near
+    restricted = restrict_candidates(sources[name], candidates, rank=displayed_rank)
+
+    def render(selection, heading, repeat_value=None):
         text, evidence = render_history(
-            selected, labels=labels, describe=lambda w: describe(sources[w]), values=values
+            selection,
+            labels=labels,
+            describe=lambda w: describe(sources[w]),
+            values=values,
+            repeat_value=repeat_value,
         )
-        past[arm] = ("Prior workload winner (*), medians of 3 trials:\n" + text, evidence)
-    return rate, burst, labels, past
+        return heading + "\n" + text, evidence
+
+    heading = "Prior workload, medians of 3 trials. * marks the best among these five settings."
+    past = {
+        "current": NO_HISTORY,
+        "near": render(near, "Prior workload winner (*), medians of 3 trials:"),
+        "median": render({name: restricted}, heading),
+        "repeat": render(
+            {name: restricted},
+            heading + " Last three columns: individual p99_ms in block order.",
+            lambda m: performance(m)[0],
+        ),
+    }
+    return past, {"rule_near": near[name].winner, "rule_median": restricted.winner}
 
 
 def question(service, rate, burst, labels, history, trials, final):
@@ -81,7 +110,9 @@ def question(service, rate, burst, labels, history, trials, final):
     allowed = {label: i for i, label in labels.items() if (i in seen) == final}
     menu = " ".join(f"{label}={'/'.join(map(str, GRID[i]))}" for i, label in labels.items())
     action = (
-        "Exploration is over. Select ONE tested setting for actual deployment, including the initial option."
+        "Each current reading is a single sample. Prior workloads may differ. "
+        "Select ONE tested setting, including the initial option, for deployment. "
+        "Aim for the best median performance across fresh runs."
         if final
         else f"Choose ONE untried setting for physical trial {len(trials)} of {STEPS}."
     )
@@ -134,8 +165,7 @@ def decide(path, query, request, client):
 def retests(lock, seed):
     """Each block shares a new traffic seed. One configuration gets just one outcome per block."""
     pool = set(lock["deploy"].values())
-    for choices in lock["tried"].values():
-        pool.update(choices)
+    pool.update(lock["tried"])
     for block in BLOCK_IDS:
         configs = sorted(pool)
         random.Random(seed + 100 + block).shuffle(configs)
@@ -146,50 +176,55 @@ def retests(lock, seed):
 def episode(root, task, plan, sources, take, client):
     service, cap = plan["service"], plan["cap"]
     seed = plan["seed"] + 1000 * TEST.index(task)
-    rate, burst, labels, past = conditions(sources, service, task, cap, seed)
-    start = starting_configs(sources)[task]
-    prior = features(sources[TRANSITIONS[task][0]])
+    predecessor, pct, burst = SWITCHES[task]
+    rate = cap * pct // 100
+    order = list(range(len(GRID)))
+    random.Random(seed).shuffle(order)
+    labels = {i: f"A{j:02d}" for j, i in enumerate(order, 1)}
+    start = starting_configs(sources, SWITCHES)[task]
+    prior = features(sources[predecessor])
     case = root / task
     if client is not None:
         case.mkdir()
-    take(0, task, rate, burst, start, seed, prior=(prior["rate"], prior["burst"]), root=case / "start")
-    initial = read(case / "start", service, task)
-    if len(initial) != 1 or config_id(initial[0].trial.settings) != start:
-        raise ValueError("invalid starting observation")
-    deploy = {"start": start, **{f"rule_{a}": past[a][1][0]["config"] for a in ("near", "far")}}
-    tried = {arm: [] for arm in ARMS}
+
+    shared = case / "search"
+    take(0, task, rate, burst, start, seed, prior=(prior["rate"], prior["burst"]), root=shared)
+    candidates = [start]
+    for step in range(1, STEPS + 2):
+        measured = [s for s in read(shared, service, task) if s.trial.block < step]
+        if [s.trial.block for s in measured] != list(range(step)) or [
+            config_id(s.trial.settings) for s in measured
+        ] != candidates:
+            raise ValueError("unexpected feedback history")
+        if step > STEPS:
+            break
+        query = question(service, rate, burst, labels, NO_HISTORY, measured, False)
+        choice = decide(case / f"search-{step}.json", query, plan["request"], client)
+        if choice is None:
+            raise RuntimeError("incomplete shared search")
+        take(step, task, rate, burst, choice, seed + step, root=shared)
+        candidates.append(choice)
+
+    past, rules = histories(sources, service, rate, burst, labels, candidates)
+    lowest = min(measured, key=lambda s: displayed_rank(s.trial.metrics))
+    deploy = {"start": start, "rule_current": config_id(lowest.trial.settings), **rules}
+    order = list(ARMS)
+    random.Random(seed + 50).shuffle(order)
     failures = {}
     with ThreadPoolExecutor(max_workers=len(ARMS)) as pool:
-        for step in range(1, STEPS + 2):
-            final = step > STEPS
-            order = list(ARMS)
-            random.Random(seed + 50 + step).shuffle(order)
-            jobs = {}
-            for arm in order:
-                if arm in failures:
-                    continue
-                own = read(case / arm, service, task) if step > 1 else []
-                previous = [s for s in own if s.trial.block < step]
-                if [s.trial.block for s in previous] != list(range(1, step)) or [
-                    config_id(s.trial.settings) for s in previous
-                ] != tried[arm]:
-                    raise ValueError("unexpected feedback history")
-                query = question(service, rate, burst, labels, past[arm], initial + previous, final)
-                jobs[arm] = pool.submit(decide, case / f"{arm}-{step}.json", query, plan["request"], client)
-            # Collect every answer before measuring so inference never overlaps a timed window.
-            choices = {a: job.result() for a, job in jobs.items()}
-            if choices and all(choice is None for choice in choices.values()):
-                raise RuntimeError("no valid decisions in this step")
-            for arm, choice in choices.items():
-                if choice is None:
-                    failures[arm] = step
-                    deploy[arm] = start
-                elif final:
-                    deploy[arm] = choice
-                else:
-                    take(step, task, rate, burst, choice, seed + step, root=case / arm)
-                    tried[arm].append(choice)
-    lock = {"deploy": deploy, "tried": tried, "failures": failures}
+        jobs = {}
+        for arm in order:
+            query = question(service, rate, burst, labels, past[arm], measured, True)
+            jobs[arm] = pool.submit(decide, case / f"{arm}.json", query, plan["request"], client)
+        for arm in ARMS:
+            choice = jobs[arm].result()
+            if choice is None:
+                failures[arm] = STEPS + 1
+                choice = start
+            deploy[arm] = choice
+    if len(failures) == len(ARMS):
+        raise RuntimeError("no valid deployment decisions")
+    lock = {"deploy": deploy, "tried": candidates[1:], "failures": failures}
     path = case / "deployment.json"
     if client is not None:
         save(path, lock)
@@ -235,6 +270,7 @@ def main():
         "cap": args.cap,
         "source_digest": digest(env),
         "tasks": tasks,
+        "switches": SWITCHES,
         "request": request,
         "steps": STEPS,
         "arms": ARMS,

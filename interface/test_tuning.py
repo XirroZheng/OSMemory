@@ -25,6 +25,23 @@ class RenderTests(TestCase):
                 [(1, False), (0, True)],
             )
 
+    def test_repeat_values_preserve_block_order_and_audit(self):
+        samples = tuple(
+            ArchivedTrial(
+                Trial(f"id-{b}", "A", "min", b, {"rate": 10}, {"key": 0}, {"loss": loss}),
+                f"pre-{b}", f"post-{b}",
+            )
+            for b, loss in enumerate((3, 1, 2), 1)
+        )
+        selected = {"A": SourceSelection(0, {0: Evidence({"loss": 2}, samples)})}
+        args = {"labels": {0: "X"}, "describe": str, "values": lambda m, ref: str(m["loss"])}
+        plain, trace = render_history(selected, **args)
+        text, repeated = render_history(selected, **args, repeat_value=lambda m: f"{m['loss']:.1f}")
+        self.assertEqual(plain, "Source A\n*X 2")
+        self.assertEqual(text, plain + " 3.0 1.0 2.0")
+        self.assertEqual(trace, repeated)
+        self.assertEqual(trace[0]["trials"], ["id-1", "id-2", "id-3"])
+
     def test_missing_winner_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "winner"):
             render_history(

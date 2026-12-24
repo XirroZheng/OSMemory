@@ -6,7 +6,7 @@ from unittest import TestCase
 
 from memory.trials import ArchivedTrial, Trial
 
-from .tuning import Evidence, aggregate, matched_sources, select
+from .tuning import Evidence, aggregate, matched_sources, restrict_candidates, select
 
 
 def sample(block, latency, throughput):
@@ -86,6 +86,16 @@ class SelectionTests(TestCase):
             self.assertEqual(selected["A"].winner, 1)
             self.assertEqual(list(selected["A"].rows), [1, 2, 3][:limit])
             self.assertIs(selected["B"].rows[4], tables["B"][4])
+
+    def test_candidate_ranking_excludes_the_global_winner(self):
+        source = table({1: 1, 2: 9, 3: 9})
+        selected = restrict_candidates(source, iter([3, 2]), rank=itemgetter("loss"))
+        self.assertEqual(selected.winner, 2)
+        self.assertEqual(set(selected.rows), {2, 3})
+        self.assertIs(selected.rows[3], source[3])
+        for invalid in ([], [2, 2], [2, 4]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                restrict_candidates(source, invalid, rank=itemgetter("loss"))
 
     def test_invalid_sources_or_budget(self):
         tables = {"A": table({1: 3})}

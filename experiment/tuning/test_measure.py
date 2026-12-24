@@ -98,8 +98,8 @@ class LiveTests(TestCase):
         with self.assertRaises(FileExistsError), measure.live(self.args):
             self.fail("overwrote a completed session")
 
-    def test_closed_loop_deploys_from_own_trials_then_replays_without_model(self):
-        out, task = self.args.output, "R21"
+    def test_shared_trials_isolated_deployments_and_replay(self):
+        out, task = self.args.output, "R31"
         case = out / task
         request = {
             "expected_model": "mock",
@@ -114,7 +114,8 @@ class LiveTests(TestCase):
             # Test the first available option, then deploy the first trial (not the last).
             label = allowed[0]
             if len(allowed) == 5:
-                label = [line[:3] for line in prompt.splitlines() if line[:3] in allowed][1]
+                current = prompt.split("physical trials in order:")[1]
+                label = [line[:3] for line in current.splitlines() if line[:3] in allowed][1]
             return {"model": "mock", "raw": label, "finish": "stop"}
 
         def execute(*args, root, **kwargs):
@@ -124,7 +125,9 @@ class LiveTests(TestCase):
         with patch.object(measure.time, "sleep"), measure.live(self.args) as take:
             prior = [
                 take(b, name, rate, burst, i, 100 + b)
-                for i, (name, rate, burst) in enumerate(workloads("sources", self.args.cap))
+                for name, rate, burst in workloads("sources", self.args.cap)
+                for i in range(36)
+                if name == "R1" or i == 0
                 for b in BLOCKS["sources"]
             ]
             sources = aggregate(prior, config_key=config_id, blocks=BLOCKS["sources"])
@@ -132,20 +135,29 @@ class LiveTests(TestCase):
             lock = online.episode(out, task, plan, sources, actual, SimpleNamespace(complete_text=answer))
 
         self.assertEqual(lock["failures"], {})
-        (initial,) = online.read(case / "start", "redis", task)
-        for arm, expected in (("current", []), ("near", ["R1"]), ("far", ["R4"])):
-            own = online.read(case / arm, "redis", task)
-            self.assertEqual([x.trial.block for x in own], [1, 2, 3, 4])
-            self.assertEqual(lock["deploy"][arm], config_id(own[0].trial.settings))
-            for step in range(1, 6):
-                evidence = json.loads((case / f"{arm}-{step}.json").read_text())["evidence"]
-                self.assertEqual([r["source"] for r in evidence["source"]], expected)
-                self.assertEqual(
-                    [r["trial"] for r in evidence["measured"]],
-                    [x.trial.trial_id for x in [initial, *own][:step]],
-                )
+        search = online.read(case / "search", "redis", task)
+        self.assertEqual([x.trial.block for x in search], list(range(5)))
+        self.assertEqual(lock["tried"], [config_id(s.trial.settings) for s in search[1:]])
+        ids = [s.trial.trial_id for s in search]
+        for step in range(1, 5):
+            evidence = json.loads((case / f"search-{step}.json").read_text())["evidence"]
+            self.assertEqual(evidence["source"], [])
+            self.assertEqual([r["trial"] for r in evidence["measured"]], ids[:step])
+        arms = {}
+        for arm, rows in (("current", 0), ("near", 1), ("median", 5), ("repeat", 5)):
+            self.assertEqual(lock["deploy"][arm], lock["tried"][0])
+            arms[arm] = json.loads((case / f"{arm}.json").read_text())
+            evidence = arms[arm]["evidence"]
+            self.assertEqual([r["source"] for r in evidence["source"]], ["R1"] * rows)
+            self.assertEqual([r["trial"] for r in evidence["measured"]], ids)
+            self.assertEqual("individual p99_ms" in arms[arm]["prompt"], arm == "repeat")
+        self.assertEqual(arms["median"]["evidence"], arms["repeat"]["evidence"])
+        self.assertCountEqual(
+            [r["config"] for r in arms["median"]["evidence"]["source"]],
+            [0, *lock["tried"]],
+        )
         blind = online.read(case / "blind", "redis", task)
-        pool = set(lock["deploy"].values()).union(*lock["tried"].values())
+        pool = set(lock["deploy"].values()).union(lock["tried"])
         self.assertCountEqual(
             [(x.trial.block, config_id(x.trial.settings)) for x in blind],
             [(block, i) for block in online.BLOCK_IDS for i in pool],
@@ -157,12 +169,17 @@ class LiveTests(TestCase):
         source_env = {"cap": self.args.cap}
         plan.update(
             tasks=[task],
+            switches=online.SWITCHES,
             steps=online.STEPS,
             arms=online.ARMS,
             blocks=online.BLOCK_IDS,
             source_digest=online.digest(source_env),
         )
         online.save(out / "plan.json", plan)
+        manifest = out / "environment.json"
+        env = json.loads(manifest.read_text())
+        env["trials"] = {task: env["trials"][task]}
+        manifest.write_text(json.dumps(env))
         rows = out / "rows.jsonl"
         rows.write_text("".join(rows.read_text().splitlines(keepends=True)[len(prior) :]))
         with (
@@ -170,15 +187,29 @@ class LiveTests(TestCase):
             patch.object(deployment, "source_bank", return_value=(sources, source_env)),
         ):
             _, results = deployment.audit(out, None)
-            self.assertEqual(len(results), 6)
+            self.assertEqual(len(results), 8)
             self.assertTrue(all(r["passing_windows"] == 5 for r in results))
             rows.write_text(rows.read_text().replace('"seed": 3,', '"seed": 4,', 1))
             with self.assertRaisesRegex(ValueError, "schedule"):
                 deployment.audit(out, None)
-        changed = case / "near-2.json"
+        changed = case / "repeat.json"
         changed.write_text(json.dumps({**json.loads(changed.read_text()), "prompt": "changed"}))
         with self.assertRaisesRegex(ValueError, "decision replay"):
             online.episode(out, task, plan, sources, replay, None)
+
+    def test_all_targets_are_held_out_and_balanced(self):
+        previous = {
+            (rate, pattern)
+            for stage in ("sources", "matrix")
+            for _, rate, pattern in workloads(stage, 100)
+        }
+        targets = [(rate, pattern) for _, rate, pattern in online.SWITCHES.values()]
+        self.assertCountEqual(targets, [(r, p) for r in (56, 74) for p in range(3)])
+        self.assertTrue(previous.isdisjoint(targets))
+
+    def test_selector_sees_only_displayed_precision(self):
+        metrics = {"p99_ms": 1.0000499, "ontime_pct": 98.9999, "batch_p05": 3500}
+        self.assertEqual(online.displayed_rank(metrics), (0, 1))
 
     def test_ladder_keeps_failing_window_and_exits(self):
         self.args.mode = "ladder"

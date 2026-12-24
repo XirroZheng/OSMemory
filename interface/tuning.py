@@ -1,7 +1,7 @@
 """Render selected data for the model. Keep source identifiers in a separate audit trail."""
 
 
-def render_history(selected, *, labels, describe, values):
+def render_history(selected, *, labels, describe, values, repeat_value=None):
     """Preserve the caller's menu order, independent of rank and retrieval priority."""
     lines, trace = [], []
     for workload, source in selected.items():
@@ -15,6 +15,8 @@ def render_history(selected, *, labels, describe, values):
             is_winner = key == source.winner
             reference = None if is_winner else source.rows[source.winner].metrics
             content = values(evidence.metrics, reference)
+            if repeat_value is not None:
+                content += " " + " ".join(repeat_value(s.trial.metrics) for s in evidence.samples)
             lines.append(("*" if is_winner else "") + label + " " + content)
             trace.append(
                 {

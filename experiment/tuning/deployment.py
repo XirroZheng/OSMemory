@@ -9,8 +9,18 @@ from memory.trials import ArchivedTrial
 from retrieval.tuning import aggregate
 
 from .measure import trial_result
-from .online import ARMS, BLOCK_IDS, INSTRUCTIONS, STEPS, episode, read, source_bank
-from .protocol import TEST, config_id, digest, rank, trial_digest
+from .online import (
+    ARMS,
+    BLOCK_IDS,
+    INSTRUCTIONS,
+    STEPS,
+    SWITCHES,
+    TEST,
+    episode,
+    read,
+    source_bank,
+)
+from .protocol import config_id, digest, rank, trial_digest
 from .scoring import write_csv
 
 
@@ -27,12 +37,11 @@ def outcomes(task, lock, samples):
     grid = aggregate(samples, config_key=config_id, blocks=BLOCK_IDS)[task]
     scores = {i: e.metrics for i, e in grid.items()}
     deploy = lock["deploy"]
+    route = lock["tried"]
+    candidates = [deploy["start"], *route]
+    best = min(candidates, key=lambda i: rank(scores[i]))
     for arm, choice in deploy.items():
-        route = lock["tried"].get(arm, [])
-        candidates = [deploy["start"], *route] if arm in ARMS else [choice]
-        best = min(candidates, key=lambda i: rank(scores[i]))
         m = scores[choice]
-        first = scores[route[0]] if route else None
         yield {
             "task": task,
             "arm": arm,
@@ -44,8 +53,9 @@ def outcomes(task, lock, samples):
             "passing_windows": sum(not rank(s.trial.metrics)[0] for s in grid[choice].samples),
             **m,
             "best_seen": best,
+            "best_p99_ms": scores[best]["p99_ms"],
+            "best_feasible": int(not rank(scores[best])[0]),
             "vs_best": compare(m, scores[best]),
-            "first_vs_start": compare(first, scores[deploy["start"]]) if first else None,
             **{f"vs_{a}": compare(m, scores[i]) for a, i in deploy.items()},
         }
 
@@ -64,6 +74,8 @@ def audit(folder, source_dir):
         or env["status"]
         or plan["seed"] != env["seed"]
         or plan["tasks"] != tasks
+        or digest(plan["switches"]) != digest(SWITCHES)
+        or set(env["trials"]) != set(tasks)
         or plan["service"] != service
         or plan["steps"] != STEPS
         or plan["cap"] != source_env["cap"]
@@ -109,9 +121,8 @@ def audit(folder, source_dir):
         if trial_digest(s for group in groups.values() for s in group) != env["trials"][task]:
             raise ValueError("trial digest changed")
         for result in outcomes(task, lock, groups[folder / task / "blind"]):
-            arm = result["arm"]
-            own = groups.get(folder / task / arm, []) if arm in ARMS else []
-            result["violations"] = sum(bool(rank(s.trial.metrics)[0]) for s in own)
+            search = groups[folder / task / "search"]
+            result["violations"] = sum(bool(rank(s.trial.metrics)[0]) for s in search[1:])
             results.append(result)
     if next(rows, None) is not None:
         raise ValueError("surplus windows")
