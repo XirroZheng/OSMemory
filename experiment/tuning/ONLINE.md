@@ -54,3 +54,14 @@ systemd-run --wait --pipe --collect -p Delegate=yes -p UMask=0077 \
 ~~~
 
 最后一条命令只需归档与对应提交，不启动服务、不请求模型。它重新生成每步提示，检查证据、标签、重试、配置、试验顺序和全部归档引用，再按盲测数据输出各组结果。CSV 中 `vs_*` 为行内方法相对相应参照的胜平负，`best_seen` 为共享实试集合含起点中事后最佳的配置，`passing_windows` 另列五次复测中同时满足两项约束的次数。
+
+## 跨批复核
+
+以实验提交保存原始目录。两批结束后，使用配对复核代码从归档重新构造每次请求和评分，核对快照中的设置、计数与请求时序。D 指向两个批次的共同目录，S 下按服务存放 sources。下列命令不需要密钥，不发起实测或模型请求。输出目录必须是新目录。
+
+~~~bash
+.venv/bin/python -B -m experiment.tuning.paired \
+    "$D"/{1,2}-{redis,memcached,nginx} --sources "$S" --output "$REPORT"
+~~~
+
+按服务生成包含种子的 CSV。汇总中的 corrected 和 introduced 分别表示 repeat 相对该行方法纠正和引入的误选数，reduction_pp 为前者减后者占所有轨迹的百分点，正值表示 repeat 占优。无可行参照时不输出区间。rule_near 有机会直接部署五项以外的配置，因此只汇报实际对比。

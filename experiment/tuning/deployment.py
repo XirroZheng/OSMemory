@@ -3,12 +3,14 @@
 import argparse
 import json
 import random
+from datetime import datetime
 from pathlib import Path
 
 from memory.trials import ArchivedTrial
 from retrieval.tuning import aggregate
+from snapshot import load_context
 
-from .measure import trial_result
+from .measure import check_settings, counters, trial_result
 from .online import (
     ARMS,
     BLOCK_IDS,
@@ -60,6 +62,35 @@ def outcomes(task, lock, samples):
         }
 
 
+def check_window(root, row):
+    """Bind the physical settings, times and counter deltas to both archived L2 reads."""
+    before, after = (load_context(sid, store=root)[1] for sid in row["snapshots"])
+    for ctx in (before, after):
+        check_settings(ctx, row["settings"])
+    if row["endpoints"] != [before["finished_at"], after["started_at"]]:
+        raise ValueError("window timestamps disagree with snapshots")
+    for group in ("foreground", "batch"):
+        old, new = (counters(ctx, Path(group)) for ctx in (before, after))
+        if row[group] != {k: v - old[k] for k, v in new.items()}:
+            raise ValueError("counter delta disagrees with snapshots")
+
+
+def check_requests(case, windows):
+    """Each decision sees its last observation and finishes before the next window."""
+    decisions = [[f"search-{i}"] for i in range(1, STEPS + 1)] + [ARMS]
+    for i, names in enumerate(decisions):
+        earliest = windows[i][1]
+        latest = windows[i + 1][0]
+        for name in names:
+            data = json.loads((case / f"{name}.json").read_text())
+            for attempt in data["attempts"]:
+                reply = attempt["reply"]
+                started = datetime.fromisoformat(reply["started"]).timestamp()
+                # Durations are rounded to milliseconds in the transport log.
+                if started < earliest or not 0 <= reply["seconds"] <= latest - started + 0.001:
+                    raise ValueError("decision overlaps measurement")
+
+
 def audit(folder, source_dir):
     plan = json.loads((folder / "plan.json").read_text())
     env = json.loads((folder / "environment.json").read_text())
@@ -88,10 +119,12 @@ def audit(folder, source_dir):
         raise ValueError("unexpected study plan")
     rows = iter((folder / "rows.jsonl").read_text().splitlines())
     seen, results = set(), []
+    previous_end = 0
     for task in tasks:
-        groups = {}
+        groups, windows = {}, []
 
-        def check(block, name, rate, burst, i, seed, *, prior=None, root, groups=groups):
+        def check(block, name, rate, burst, i, seed, *, prior=None, root, groups=groups, windows=windows):
+            nonlocal previous_end
             row = json.loads(next(rows))
             expected = {
                 "service": service,
@@ -107,6 +140,12 @@ def audit(folder, source_dir):
             }
             if any(row[k] != v for k, v in expected.items()):
                 raise ValueError("window does not match the schedule")
+            check_window(root, row)
+            start, end = (datetime.fromisoformat(t).timestamp() for t in row["endpoints"])
+            if previous_end > start:
+                raise ValueError("measurement windows overlap")
+            windows.append((start, end))
+            previous_end = end
             sample = ArchivedTrial(trial_result(row), *row["snapshots"])
             ids = {sample.trial.trial_id, sample.before, sample.after}
             if len(ids) != 3 or not seen.isdisjoint(ids):
@@ -115,6 +154,7 @@ def audit(folder, source_dir):
             groups.setdefault(root, []).append(sample)
 
         lock = episode(folder, task, plan, sources, check, None)
+        check_requests(folder / task, windows)
         for root, group in groups.items():
             if trial_digest(group) != trial_digest(read(root, service, task)):
                 raise ValueError("window and L3 disagree")

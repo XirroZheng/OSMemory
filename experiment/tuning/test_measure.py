@@ -14,7 +14,7 @@ from collection import cgroups, targets
 from memory import MemoryReader
 from retrieval.tuning import aggregate
 
-from . import deployment, measure, online
+from . import deployment, measure, online, paired
 from .protocol import BLOCKS, OBJECTIVE, config_id, trial_digest, workloads
 
 
@@ -189,7 +189,22 @@ class LiveTests(TestCase):
             _, results = deployment.audit(out, None)
             self.assertEqual(len(results), 8)
             self.assertTrue(all(r["passing_windows"] == 5 for r in results))
-            rows.write_text(rows.read_text().replace('"seed": 3,', '"seed": 4,', 1))
+            decision = case / "median.json"
+            original = decision.read_text()
+            altered = json.loads(original)
+            altered["attempts"][0]["reply"]["seconds"] = 3600
+            decision.write_text(json.dumps(altered))
+            with self.assertRaisesRegex(ValueError, "overlaps"):
+                deployment.audit(out, None)
+            decision.write_text(original)
+            original = rows.read_text()
+            first, rest = original.split("\n", 1)
+            changed = json.loads(first)
+            changed["batch"]["nr_periods"] += 1
+            rows.write_text(json.dumps(changed) + "\n" + rest)
+            with self.assertRaisesRegex(ValueError, "counter delta"):
+                deployment.audit(out, None)
+            rows.write_text(original.replace('"seed": 3,', '"seed": 4,', 1))
             with self.assertRaisesRegex(ValueError, "schedule"):
                 deployment.audit(out, None)
         changed = case / "repeat.json"
@@ -199,9 +214,7 @@ class LiveTests(TestCase):
 
     def test_all_targets_are_held_out_and_balanced(self):
         previous = {
-            (rate, pattern)
-            for stage in ("sources", "matrix")
-            for _, rate, pattern in workloads(stage, 100)
+            (rate, pattern) for stage in ("sources", "matrix") for _, rate, pattern in workloads(stage, 100)
         }
         targets = [(rate, pattern) for _, rate, pattern in online.SWITCHES.values()]
         self.assertCountEqual(targets, [(r, p) for r in (56, 74) for p in range(3)])
@@ -248,3 +261,38 @@ class LiveTests(TestCase):
         self.assertIsNone(online.decide(path, query, request, model))
         self.assertEqual(model.complete_text.call_count, 2)
         self.assertIsNone(online.decide(path, query, request, None))
+
+
+class PairedTests(TestCase):
+    def test_interval_resamples_switches_within_service(self):
+        self.assertEqual(paired.interval([[2, 2], [-1, -1]]), (2, 2))
+        self.assertEqual(paired.interval([[0, 1], [0, -1]]), (-2, 2))
+        # The extremes of four independent draws each have probability 1/256.
+        self.assertEqual(paired.interval([[0, 1, 1, 2]]), (1, 7))
+
+    def test_both_repeats_stay_in_the_same_cluster(self):
+        arms = (*online.ARMS, "start", "rule_current", "rule_median", "rule_near")
+        row = {
+            "failed_at": None,
+            "feasible": 1,
+            "best_feasible": 1,
+            "vs_best": "tie",
+            "deploy": 0,
+            **{f"vs_{arm}": "tie" for arm in arms},
+        }
+        pairs = {
+            (s, t, b): {a: row.copy() for a in arms}
+            for s in paired.SERVICES
+            for t in online.TEST
+            for b in (1, 2)
+        }
+        for (_, _, batch), group in pairs.items():
+            group["median" if batch == 1 else "repeat"].update(vs_best="loss", deploy=1)
+        summary = paired.summarize(pairs)
+        self.assertEqual(summary["median"]["interval_pp"], [0, 0])
+        self.assertEqual(summary["median"]["introduced"], 18)
+        self.assertEqual(summary["median"]["corrected"], 18)
+        self.assertEqual(summary["current"]["interval_pp"], [-50, -50])
+        self.assertNotIn("errors", summary["rule_near"])
+        with self.assertRaisesRegex(ValueError, "two complete"):
+            paired.paired([], None)
