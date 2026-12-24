@@ -1,12 +1,10 @@
 # OSMemory
 
-[在线调优与终选复测](experiment/tuning/ONLINE.md) · [离线实验](experiment/tuning/README.md)
-
-当前主问题是相同预算下，L3 保存的实测记录经 L4 筛选、L5 展示后，能否改善模型最终部署的配置。每次探索都真实执行，终选独立复测。离线研究用于理解探索过程。
+[v3.0 实测结果](experiment/tuning/RESULTS.md) · [在线调优与终选复测](experiment/tuning/ONLINE.md) · [离线实验](experiment/tuning/README.md)
 
 **负载变化后，哪些历史信息能让语言模型用有限的实测机会选出部署后表现更好的配置？**
 
-Redis、Memcached 和 Nginx 共用相同的测量入口。固定起点、菜单和四次试验预算，比较无来源记忆、同模式较近与较远来源的冠军记录。四次试验结束后单独决定部署方案，再和起点、直接复用历史冠军两种做法一起盲测。[实验沿革与证据边界](experiment/README.md)说明早期回放结果的适用范围。
+L3 保存关联快照的调优结果，L4 匹配负载并筛选历史，L5 只向模型展示被授权的证据。Redis、Memcached 和 Nginx 共用相同的测量入口。固定起点、菜单和四次试验预算，比较无来源记忆、同模式较近与较远来源的冠军记录。四次试验结束后单独决定部署方案，再和起点、直接复用历史冠军两种做法一起盲测。[实验沿革与证据边界](experiment/README.md)说明早期回放结果的适用范围。
 
 运行环境为 Linux 和 Python 3.11 或更新版本。使用项目虚拟环境运行采集、归档与测试。涉及 cgroup 的采集要求目标位于 cgroup v2 文件系统。
 

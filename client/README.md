@@ -4,7 +4,7 @@
 
 ## 配置
 
-在 ECS 的仓库根目录运行。主配置使用 [DeepSeek 官方 Responses API](https://api-docs.deepseek.com/zh-cn/api/create-response/)，推理强度为 `low`。密钥只在隐藏输入提示中填写。WSL 的单元测试无需真实密钥。
+在 ECS 的仓库根目录运行。下面的配置示例使用 [DeepSeek 官方 Responses API](https://api-docs.deepseek.com/zh-cn/api/create-response/)，推理强度为 `low`。密钥只在隐藏输入提示中填写。WSL 的单元测试无需真实密钥。
 
 ~~~bash
 .venv/bin/python -B -m client.configure main --url https://api.deepseek.com/responses \
@@ -19,6 +19,7 @@
 
 ## 会话边界
 
+- 在线调优使用 `--profile` 指定本机配置，并以 `--expected-model` 检查模型返回名。不同端点单独保存配置。切换渠道时重新建立实验目录，不合并轨迹。
 - 单步调优调用 `model.complete_text(prompt, instructions=instructions, timeout=90, stream=True)`。每次发送[实验计划](../experiment/tuning/README.md)冻结的公共指令和一个用户输入，不发工具。不同轨迹可并发使用同一无状态客户端。调用方决定本轮附带哪些历史。
 - 每次 `ask` 独立管理工具调用 ID、启动标识别名和历史。只为同一问题保留上轮有序输出项，包含不透明推理项、消息、函数调用及对应结果。每次发送 `store=false`，不依赖 `previous_response_id` 或持久会话。服务端实际留存规则由服务商决定。
 - 传 `stream=True, on_text=回调` 可预览正文增量。完整终态才用于决策与工具执行。流中断、模型标识中途改变、重复调用 ID 或未授权工具不会产生有效答案。可用 `expected_model` 校验每轮返回的模型名。第三方网关返回的标识无法独立证明后端身份。

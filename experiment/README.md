@@ -1,8 +1,8 @@
 # 调优实验与证据边界
 
-[在线对照](tuning/ONLINE.md)从来源档案重新检索，每次探索由 ECS 实际执行。终选锁定后在新窗口复测，按部署效果配对。
+[在线对照](tuning/ONLINE.md)从来源档案重新检索，每次探索由 ECS 实际执行。终选锁定后在新窗口复测，按部署效果配对。详见 [v3.0 实测结果](tuning/RESULTS.md)。
 
-[当前实验说明](tuning/README.md)涵盖采集、冻结、推理与离线评分。主问题是负载变化后，给定同样的初始观测、动作和预算，哪些历史能让模型更早找到满足约束的配置。
+[离线实验说明](tuning/README.md)涵盖采集、冻结、推理与离线评分。主问题是负载变化后，给定同样的初始观测、动作和预算，哪些历史能让模型更早找到满足约束的配置。
 
 ## 如何解读结果
 
@@ -31,6 +31,6 @@
 
 v2.6.1 只做清理和复核。保留原始结果，分离评分目录，明确实际探索次数与未中惩罚，固定跨批比较方向。没有新增压测或模型样本。
 
-- [早期三点辨识实验及命令](https://github.com/XirroZheng/OSMemory/tree/v2.6/experiment)保留在原标签。当前入口为 `python3 -B -m experiment.tuning.decision`。
+- [早期三点辨识实验及命令](https://github.com/XirroZheng/OSMemory/tree/v2.6/experiment)保留在原标签。离线入口为 `python3 -B -m experiment.tuning.decision`。
 - 复核旧结果时按各阶段记录的提交执行。v2.2 推理用 `6e746f9`，v2.4 追加对照用 `a88e36d`，两者均不同于同名版本标签。测量目录、原始应答和凭据留在仓库外。
 - 在仓库根目录用 `python3 -B -m unittest discover` 检查实现。单元测试使用临时数据与模拟应答，不发起正式压测或模型请求。
