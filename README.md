@@ -1,6 +1,6 @@
 # OSMemory
 
-[v3.0 实测结果](experiment/tuning/RESULTS.md) · [在线调优与终选复测](experiment/tuning/ONLINE.md) · [离线实验](experiment/tuning/README.md)
+[终选实验结果](experiment/tuning/SELECTION.md) · [v3.0 实测结果](experiment/tuning/RESULTS.md) · [在线调优与终选复测](experiment/tuning/ONLINE.md) · [离线实验](experiment/tuning/README.md)
 
 **负载变化后，哪些历史信息能让语言模型用有限的实测机会选出部署后表现更好的配置？**
 
