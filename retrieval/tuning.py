@@ -65,11 +65,32 @@ def select(tables, *, target, sources, rank, limit) -> dict[str, SourceSelection
         raise ValueError("expected each source exactly once")
     if type(limit) is not int or limit < 1:
         raise ValueError("positive row budget required")
-    selected = {}
-    for w in sources:
-        table = tables[w]
-        if not table:
-            raise ValueError("empty source")
-        order = sorted(table, key=lambda k: (rank(table[k].metrics), k))
-        selected[w] = SourceSelection(order[0], {k: table[k] for k in order[:limit]})
-    return selected
+    return {w: _top(tables[w], rank, limit) for w in sources}
+
+
+def _top(table, rank, limit):
+    if not table:
+        raise ValueError("empty source")
+    order = sorted(table, key=lambda k: (rank(table[k].metrics), k))
+    return SourceSelection(order[0], {k: table[k] for k in order[:limit]})
+
+
+def matched_sources(sources, *, service, rate, burst, rank):
+    """Match service and arrival pattern before ranking any configuration."""
+    distances = {}
+    for workload, table in sources.items():
+        first = next(iter(table.values()), None)
+        if not first or not first.samples:
+            raise ValueError("missing source evidence")
+        features = first.samples[0].trial.features
+        if not {"service", "burst", "rate"} <= features.keys():
+            raise ValueError("missing source features")
+        if features["service"] == service and features["burst"] == burst:
+            distances[workload] = abs(features["rate"] - rate)
+    if len(distances) < 2 or len(set(distances.values())) != len(distances):
+        raise ValueError("need distinct near and far sources with unambiguous distances")
+    ordered = sorted(distances, key=distances.get)
+    return {
+        mode: {w: _top(sources[w], rank, 1)}
+        for mode, w in (("near", ordered[0]), ("far", ordered[-1]))
+    }

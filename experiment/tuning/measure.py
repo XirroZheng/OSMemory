@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -116,18 +116,14 @@ def counters(ctx, group):
     return values
 
 
-def run(args):
+@contextmanager
+def _windows(args):
+    """Own one service and its delegated CPU groups for a series of measurements."""
     out = args.output.resolve()
-    starts = None
-    if args.mode == "profile":
-        folder = out.parent / "sources"
-        source_env = json.loads((folder / "environment.json").read_text())
-        tables, actual = read_stage(folder, TRAIN, "sources", args.service, BLOCKS["sources"])
-        if source_env["trials"] != actual or source_env["cap"] != args.cap:
-            raise ValueError("profile requires the matching source archive")
-        starts = starting_configs(tables)
-        previous = {w: (rate, burst) for w, rate, burst in workloads("sources", args.cap)}
-    out.mkdir()
+    out.mkdir(exist_ok=args.mode == "online")
+    manifest = out / "environment.json"
+    if manifest.exists() or (out / "rows.jsonl").exists():
+        raise FileExistsError(f"measurement already exists in {out}")
     driver, fg, bg = cpu_groups()
     sample = collection.prepare(*FIELDS, sources=("cgroup",), cgroups=(fg, bg), discovery="off")
 
@@ -141,6 +137,8 @@ def run(args):
         return int(Path("/proc/stat").read_text().splitlines()[0].split()[8])
 
     def configure(i):
+        if type(i) is not int or not 0 <= i < len(GRID):
+            raise ValueError("configuration outside the grid")
         ms, weight, quota_pct = GRID[i]
         readback = {}
         for file, value in {
@@ -153,7 +151,7 @@ def run(args):
                 raise RuntimeError("CPU settings not applied")
         return readback
 
-    root = Path(collection.__file__).resolve().parents[1]
+    repo = Path(collection.__file__).resolve().parents[1]
     files = [
         Path(__file__),
         Path(__file__).with_name("protocol.py"),
@@ -179,8 +177,8 @@ def run(args):
         "service": args.service,
         "version": services.version(args.service, args.binary),
         "compiler": command("gcc", "--version"),
-        "git": command("git", "-C", root, "rev-parse", "HEAD"),
-        "status": command("git", "-C", root, "status", "--short"),
+        "git": command("git", "-C", repo, "rev-parse", "HEAD"),
+        "status": command("git", "-C", repo, "status", "--short"),
         "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
         "limits": {
             str(g): {
@@ -199,8 +197,9 @@ def run(args):
         "args": sys.argv,
     }
     samples = {}
-    manifest = out / "environment.json"
-    manifest.write_text(json.dumps(env, indent=2))
+    stores = set()
+    with manifest.open("x") as f:
+        json.dump(env, f, indent=2)
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         counter = tmp / "counter"
@@ -216,15 +215,13 @@ def run(args):
         server, sock = services.start(args.service, args.binary, tmp, lambda *cmd: spawn(fg, *cmd))
         worker = spawn(bg, args.load, "background", counter)
         results = stack.enter_context((out / "rows.jsonl").open("x"))
-        for b, name, rate, burst, i in jobs(args.mode, args.cap, args.seed, starts=starts):
-            _, seed = block_seeds(args.seed, b)
-            readback = configure(i)
+        driver_args = (args.load, args.service, sock, counter)
 
-            driver_args = (args.load, args.service, sock, counter)
-            if starts is not None:
-                # Recreate the previous traffic at its winner before changing only traffic.
-                prior = TRANSITIONS[name][0]
-                old_rate, old_burst = previous[prior]
+        def measure(block, name, rate, burst, i, seed, *, prior=None, root=None):
+            root = out / "memory" if root is None else Path(root).resolve()
+            readback = configure(i)
+            if prior is not None:
+                old_rate, old_burst = prior
                 command(*driver_args, str(old_rate), str(old_burst), str(seed), str(args.seconds))
             cmd = (*driver_args, str(rate), str(burst), str(seed))
             if args.warm:
@@ -242,7 +239,7 @@ def run(args):
             row = dict(
                 trial=uuid.uuid4().hex,
                 service=args.service,
-                block=b,
+                block=block,
                 workload=name,
                 rate=rate,
                 burst=burst,
@@ -252,18 +249,23 @@ def run(args):
                 steal_ticks=stolen,
                 **y,
             )
-            if starts is not None:
-                row["predecessor"] = prior
+            if args.mode == "online":
+                row["store"] = os.path.relpath(root, out)
+                row["prior"] = prior
+            elif prior is not None:
+                row["predecessor"] = TRANSITIONS[name][0]
             for g in (fg, bg):
                 old, new = (counters(c, g) for c in (pre, post))
                 row[g.name] = {k: v - old[k] for k, v in new.items()}
             row["endpoints"] = [pre["finished_at"], post["started_at"]]
             trial = trial_result(row)
-            row["snapshots"] = record_trial(pre, post, trial, root=out / "memory", experiment=args.service)
-            samples.setdefault(name, []).append(ArchivedTrial(trial, *row["snapshots"]))
+            row["snapshots"] = record_trial(pre, post, trial, root=root, experiment=args.service)
+            stores.add(root)
+            archived = ArchivedTrial(trial, *row["snapshots"])
+            samples.setdefault(name, []).append(archived)
             print(json.dumps(row), file=results, flush=True)
             print(
-                b,
+                block,
                 name,
                 rate,
                 i,
@@ -273,11 +275,47 @@ def run(args):
                 row["foreground"]["nr_throttled"],
                 flush=True,
             )
-            if args.mode == "ladder" and (y["late"] > 0.01 * y["n"] or y["elapsed_s"] > args.seconds + 0.1):
-                break
-    sync(out / "memory")
+            return archived, row
+
+        yield measure
+    for store in stores:
+        sync(store)
     env["trials"] = {w: trial_digest(group) for w, group in samples.items()}
     manifest.write_text(json.dumps(env, indent=2))
+
+
+@contextmanager
+def live(args):
+    """Yield a single-window actuator. Each call returns the trial and its L3 endpoints."""
+    with _windows(args) as measure:
+
+        def take(block, name, rate, burst, i, seed, *, prior=None, root=None):
+            archived, _ = measure(block, name, rate, burst, i, seed, prior=prior, root=root)
+            return archived
+
+        yield take
+
+
+def run(args):
+    out = args.output.resolve()
+    starts = None
+    if args.mode == "profile":
+        folder = out.parent / "sources"
+        source_env = json.loads((folder / "environment.json").read_text())
+        tables, actual = read_stage(folder, TRAIN, "sources", args.service, BLOCKS["sources"])
+        if source_env["trials"] != actual or source_env["cap"] != args.cap:
+            raise ValueError("profile requires the matching source archive")
+        starts = starting_configs(tables)
+        previous = {w: (rate, burst) for w, rate, burst in workloads("sources", args.cap)}
+    with _windows(args) as measure:
+        for b, name, rate, burst, i in jobs(args.mode, args.cap, args.seed, starts=starts):
+            _, seed = block_seeds(args.seed, b)
+            prior = previous[TRANSITIONS[name][0]] if starts is not None else None
+            _, row = measure(b, name, rate, burst, i, seed, prior=prior)
+            if args.mode == "ladder" and (
+                row["late"] > 0.01 * row["n"] or row["elapsed_s"] > args.seconds + 0.1
+            ):
+                break
 
 
 if __name__ == "__main__":

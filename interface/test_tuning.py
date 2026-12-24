@@ -1,10 +1,12 @@
 """L5 uses the winner chosen by L4 even if the evidence is reordered."""
 
+from operator import itemgetter
 from unittest import TestCase
 
+from memory.trials import ArchivedTrial, Trial
 from retrieval.tuning import Evidence, SourceSelection
 
-from .tuning import render_history
+from .tuning import render_history, render_trials
 
 
 class RenderTests(TestCase):
@@ -31,3 +33,28 @@ class RenderTests(TestCase):
                 describe=str,
                 values=str,
             )
+
+    def test_trial_order_and_separate_audit(self):
+        rows = [
+            ArchivedTrial(
+                Trial(f"id-{i}", "T", "min", i, {"rate": 10}, {"key": i}, {"loss": i * 2}),
+                f"pre-{i}", f"post-{i}",
+            )
+            for i in (1, 2)
+        ]
+
+        def render(trials):
+            return render_trials(
+                trials, labels={2: "A01", 1: "A02"}, config_key=itemgetter("key"),
+                values=lambda m: str(m["loss"]),
+            )
+
+        self.assertEqual(render([]), ("", []))
+        text, trace = render(rows)
+        self.assertEqual(text, "A02 2\nA01 4")
+        self.assertEqual(trace, [
+            {"trial": f"id-{i}", "snapshots": [f"pre-{i}", f"post-{i}"], "config": i}
+            for i in (1, 2)
+        ])
+        with self.assertRaises(ValueError):
+            render(rows * 2)

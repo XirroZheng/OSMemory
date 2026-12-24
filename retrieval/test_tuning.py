@@ -6,7 +6,7 @@ from unittest import TestCase
 
 from memory.trials import ArchivedTrial, Trial
 
-from .tuning import Evidence, aggregate, select
+from .tuning import Evidence, aggregate, matched_sources, select
 
 
 def sample(block, latency, throughput):
@@ -99,3 +99,38 @@ class SelectionTests(TestCase):
         for limit in (True, 0, -1, 1.5):
             with self.assertRaises(ValueError):
                 choose(tables, ["A"], limit=limit)
+
+
+class MatchTests(TestCase):
+    def setUp(self):
+        rows = []
+        for name, service, rate, burst in (
+            ("low", "db", 50, 1), ("high", "db", 80, 1),
+            ("other", "app", 60, 1), ("steady", "db", 180, 0),
+        ):
+            for period, latency in ((10, 5), (50, 1)):
+                features = {"rate": rate, "service": service, "burst": burst}
+                row = sample(1, latency, 4000)
+                trial = replace(row.trial, workload=name, features=features, settings={"period": period})
+                rows.append(replace(row, trial=trial))
+        self.sources = grouped(rows, [1])
+
+    def match(self, rate):
+        return matched_sources(
+            self.sources, service="db", rate=rate, burst=1, rank=itemgetter("latency")
+        )
+
+    def test_equal_row_budget_and_distance_order(self):
+        for rate, near, far in [(60, "low", "high"), (82, "high", "low")]:
+            result = self.match(rate)
+            for arm, name in (("near", near), ("far", far)):
+                self.assertEqual(list(result[arm]), [name])
+                self.assertEqual(result[arm][name].winner, 50)
+                self.assertEqual(result[arm][name].rows, {50: self.sources[name][50]})
+
+    def test_ambiguous_and_missing_matches(self):
+        with self.assertRaises(ValueError):
+            self.match(65)
+        del self.sources["low"]
+        with self.assertRaises(ValueError):
+            self.match(55)

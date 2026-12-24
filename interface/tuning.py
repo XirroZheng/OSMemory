@@ -26,3 +26,17 @@ def render_history(selected, *, labels, describe, values):
                 }
             )
     return "\n".join(lines) or "No history.", trace
+
+
+def render_trials(trials, *, labels, config_key, values):
+    """Expose measured outcomes in caller order. Keep archive identity out of the text."""
+    lines, trace, seen = [], [], set()
+    for sample in trials:
+        trial = sample.trial
+        key = config_key(trial.settings)
+        if key in seen or key not in labels:
+            raise ValueError("expected distinct trials with known menu labels")
+        seen.add(key)
+        lines.append(f"{labels[key]} {values(trial.metrics)}")
+        trace.append({"trial": trial.trial_id, "snapshots": [sample.before, sample.after], "config": key})
+    return "\n".join(lines), trace
