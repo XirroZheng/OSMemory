@@ -53,6 +53,8 @@ def outcomes(task, lock, samples):
 def audit(folder, source_dir):
     plan = json.loads((folder / "plan.json").read_text())
     env = json.loads((folder / "environment.json").read_text())
+    if "trials" not in env:
+        raise ValueError("incomplete measurement archive")
     service = env["service"]
     sources, source_env = source_bank(source_dir, service)
     tasks = list(TEST)

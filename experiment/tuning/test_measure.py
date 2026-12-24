@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from client import ModelError
 from collection import cgroups, targets
 from memory import MemoryReader
 from retrieval.tuning import aggregate
@@ -196,6 +197,16 @@ class LiveTests(TestCase):
         self.assertEqual(compare(measured(2), measured(1)), "loss")
         self.assertEqual(compare(measured(2, 99, 3500), measured(1, 98)), "win")
         self.assertEqual(compare(measured(2, 98), measured(1, 100, 3499)), "tie")
+
+    def test_no_decision_fallback_on_service_rejection(self):
+        model = Mock()
+        path = self.args.output.parent / "failure.json"
+        request = {"expected_model": "mock", "instructions": "test", "stream": True, "timeout": 1}
+        model.complete_text.side_effect = ModelError("http_error", 402)
+        with self.assertRaisesRegex(RuntimeError, "HTTP 402"):
+            online.decide(path, ("query", {"A01": 0}, {}), request, model)
+        self.assertEqual(model.complete_text.call_count, 1)
+        self.assertEqual(json.loads(path.read_text())["attempts"][0]["reply"]["status"], 402)
 
     def test_unmeasured_deployment_is_refused_even_on_retry(self):
         model = Mock()

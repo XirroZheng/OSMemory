@@ -118,6 +118,10 @@ def decide(path, query, request, client):
         reply = ask(client, prompt, request) if client is not None else saved["attempts"][n]["reply"]
         label, error = decode({"menu": allowed, "start": None}, {}, reply, request["expected_model"])
         record["attempts"].append({"reply": reply, "error": error})
+        if error == "http_error" and reply.get("status") in {401, 402, 403, 404}:
+            if client is not None:
+                save(path, record)
+            raise RuntimeError(f"model service unavailable (HTTP {reply['status']})")
         if not error:
             break
     if client is not None:
@@ -174,6 +178,8 @@ def episode(root, task, plan, sources, take, client):
                 jobs[arm] = pool.submit(decide, case / f"{arm}-{step}.json", query, plan["request"], client)
             # Collect every answer before measuring so inference never overlaps a timed window.
             choices = {a: job.result() for a, job in jobs.items()}
+            if choices and all(choice is None for choice in choices.values()):
+                raise RuntimeError("no valid decisions in this step")
             for arm, choice in choices.items():
                 if choice is None:
                     failures[arm] = step
