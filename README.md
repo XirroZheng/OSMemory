@@ -1,10 +1,17 @@
 # OSMemory
 
-[终选实验结果](experiment/tuning/SELECTION.md) · [v3.0 实测结果](experiment/tuning/RESULTS.md) · [在线调优与终选复测](experiment/tuning/ONLINE.md) · [离线实验](experiment/tuning/README.md)
+[在线调优与跨模型对照](experiment/tuning/ONLINE.md) · [终选实验结果](experiment/tuning/SELECTION.md) · [v3.0 实测结果](experiment/tuning/RESULTS.md) · [离线实验](experiment/tuning/README.md)
 
-**负载变化后，哪些历史信息能让语言模型用有限的实测机会选出部署后表现更好的配置？**
+**负载变化后，哪些历史信息能帮模型减少代价高的尝试，选出部署后表现更好的配置？**
 
-L3 保存关联快照的调优结果，L4 匹配负载并筛选历史，L5 只向模型展示被授权的证据。Redis、Memcached 和 Nginx 共用相同的测量入口。[v3.0](experiment/tuning/RESULTS.md) 比较不同来源对四步探索与部署的影响。[当前实验](experiment/tuning/ONLINE.md) 固定四步实测和候选，只改变终选时模型能看到的历史，锁定后用新窗口复测。[实验沿革与证据边界](experiment/README.md)说明早期回放结果的适用范围。
+L3 保存每次调优的设置、结果和前后快照。L4 根据负载和已试配置筛选历史，L5 将可见证据和审计引用分开。Redis、Memcached 和 Nginx 共用测量入口。实验程序把模型选择写入临时 cgroup，回读设置，再施加负载。
+
+[在线实验](experiment/tuning/ONLINE.md)分开检验两个问题。
+
+- **探索**　同一负载再次出现时，给模型一条固定的历史推荐，或每轮重新检索尚未试过的最佳项，与不提供来源历史对照。每条路径有四次实测机会，用新的测量窗口复核最慢的一次尝试和最终部署。
+- **终选**　固定已完成的实测轨迹，让不同模型在同一组候选中选择。只改变历史证据，重复请求以区分模型自身波动与历史造成的选择变化。
+
+两种实验使用不同的切换集合，分开报告。见[实验沿革与证据边界](experiment/README.md)。
 
 运行环境为 Linux 和 Python 3.11 或更新版本。使用项目虚拟环境运行采集、归档与测试。涉及 cgroup 的采集要求目标位于 cgroup v2 文件系统。
 

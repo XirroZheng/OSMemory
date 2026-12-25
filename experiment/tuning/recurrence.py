@@ -148,6 +148,14 @@ def episode(folder, task, plan, sources, table, take, clients=None):
     return lock
 
 
+def recommendation_use(arm, route, ranked):
+    """With four distinct trials the next eligible row is always within the top four."""
+    for j, actual in enumerate(route):
+        previous = route[:j]
+        shown = ranked[0] if arm == "fixed" else next(i for i in ranked if i not in previous)
+        yield "already_tried" if shown in previous else "followed" if shown == actual else "ignored"
+
+
 def outcomes(case, lock, groups):
     task = case.name
     grid = aggregate(groups[case / "blind"], config_key=config_id, blocks=BLOCK_IDS)[task]
@@ -168,6 +176,9 @@ def outcomes(case, lock, groups):
             **identity,
             "start": start,
             **{f"step{j}": i for j, i in enumerate(route, 1)},
+            "recommendations": list(recommendation_use(arm, route, lock["rule"]))
+            if arm in ("fixed", "untried")
+            else [],
             "worst_ms": max(latency),
             "geomean_ms": geometric_mean(latency),
             "observed_worst_ms": max((s.trial.metrics["p99_ms"] for s in own), default=None),
@@ -259,20 +270,23 @@ def summary(rows):
             b = paths[s, t, "rule" if ref == "top4" else m, ref]
             return log(a[field] / b[field])
 
-        def switches(service, field="worst_ms", minimum=1):
+        def switches(service, field="worst_ms", required=()):
             return [
-                fmean(contrast(service, t, m, field) for m in complete[service, t])
+                fmean(contrast(service, t, m, field) for m in required or available)
                 for t in TEST
-                if len(complete[service, t]) >= minimum
+                if (available := complete[service, t]) and all(m in available for m in required)
             ]
+
+        def subset(required):
+            return [switches(s, required=required) for s in SERVICES]
 
         groups = [switches(s) for s in SERVICES]
         fields = ["geomean_ms", "p99_ms"]
         if ref != "top4":
             fields.append("observed_worst_ms")
-        return {
+        report = {
             "worst_ratio_and_ci": paired_ratio(groups),
-            "all_models_ratio_and_ci": paired_ratio([switches(s, minimum=len(models)) for s in SERVICES]),
+            "all_models_ratio_and_ci": paired_ratio(subset(models)),
             "worst_ratio_by_model": {
                 m: ratio([contrast(s, t, m) for s, t in cases if m in complete[s, t]]) for m in models
             },
@@ -282,6 +296,16 @@ def summary(rows):
                 paths[s, t, m, "untried"]["vs_rule" if ref == "top4" else "vs_" + ref] for s, t, m in pairs
             ),
         }
+
+        if ref == "fixed" and len(models) > 1:
+            report["omitting_model"] = {}
+            for omitted in models:
+                kept = subset([m for m in models if m != omitted])
+                report["omitting_model"][omitted] = {
+                    "switches": sum(map(len, kept)),
+                    "worst_ratio_and_ci": paired_ratio(kept),
+                }
+        return report
 
     result = {ref: comparison(ref) for ref in ("fixed", "current", "top4")}
     result["coverage"] = {
@@ -299,6 +323,10 @@ def summary(rows):
             "slower_than_start": sum(r["losses"] for r in selected),
             "deployment_infeasible": sum(not r["feasible"] for r in selected),
             "deployment_errors": sum(r["vs_best"] == "loss" for r in selected),
+            "same_as_observed_best": sum(r["deploy"] == r["current_min"] for r in selected),
+            "recommendations_by_step": [
+                Counter(values) for values in zip(*(r["recommendations"] for r in selected), strict=True)
+            ],
         }
     return result
 

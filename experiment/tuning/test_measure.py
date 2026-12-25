@@ -351,6 +351,19 @@ class LiveTests(TestCase):
         with self.assertRaisesRegex(ValueError, "decision replay"):
             r.audit(out, None)
 
+    def test_ignored_recommendation_remains_eligible_until_tried(self):
+        from .recurrence import recommendation_use
+
+        route, ranked = [8, 3, 1, 2], [3, 2, 1, 4]
+        self.assertEqual(
+            list(recommendation_use("untried", route, ranked)),
+            ["ignored", "followed", "ignored", "followed"],
+        )
+        self.assertEqual(
+            list(recommendation_use("fixed", route, ranked)),
+            ["ignored", "followed", "already_tried", "already_tried"],
+        )
+
     def test_all_targets_are_held_out_and_balanced(self):
         previous = {
             (rate, pattern) for stage in ("sources", "matrix") for _, rate, pattern in workloads(stage, 100)
@@ -449,6 +462,9 @@ class PairedTests(TestCase):
                                 "task": task,
                                 "profile": model,
                                 "arm": arm,
+                                "deploy": 1,
+                                "current_min": 1,
+                                "recommendations": ["followed"] * 4 if arm in ("fixed", "untried") else [],
                                 "worst_ms": latency,
                                 "geomean_ms": latency,
                                 "observed_worst_ms": latency,
@@ -477,6 +493,11 @@ class PairedTests(TestCase):
         self.assertEqual(report["fixed"]["worst_ratio_and_ci"][0], round(0.5 ** (23 / 24), 4))
         self.assertEqual(report["fixed"]["all_models_ratio_and_ci"], [0.5] * 3)
         self.assertEqual(report["counts/untried"]["paths"], 47)
+        self.assertEqual(report["counts/untried"]["recommendations_by_step"], [{"followed": 47}] * 4)
+        self.assertEqual(report["counts/current"]["recommendations_by_step"], [])
+        omitted = report["fixed"]["omitting_model"]
+        self.assertEqual(omitted["a"], {"switches": 24, "worst_ratio_and_ci": [1.0] * 3})
+        self.assertEqual(omitted["b"], {"switches": 23, "worst_ratio_and_ci": [0.25] * 3})
         for row in rows:
             if row["profile"] == "a" and row["arm"] == "current":
                 row["failed_at"] = 1
