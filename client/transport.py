@@ -1,10 +1,12 @@
-"""One stateless Responses POST. Never follow redirects or log provider payloads."""
+"""Stateless JSON or event-stream POST. Never follow redirects or log provider payloads."""
 
+import hashlib
 import json
+import os
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.parse import urlsplit
 
-from .model import ModelError
+from .model import Model, ModelError
 
 _MAX_DOCUMENT = 4 * 1024 * 1024
 _MAX_STREAM = 32 * 1024 * 1024
@@ -22,11 +24,9 @@ def _document(data):
     return doc
 
 
-def _stream(response, on_text):
-    """Deltas are previews only. Return the complete terminal payload, including all tool items."""
+def _events(response):
     remaining = _MAX_STREAM
     data = bytearray()
-    identity = {}
     while True:
         line = response.readline(min(remaining, _MAX_DOCUMENT) + 1)
         if not line:
@@ -43,9 +43,15 @@ def _stream(response, on_text):
         if line or not data:
             continue
         if data.strip() == b"[DONE]":
-            raise ModelError("incomplete_stream")
-        event = _document(data)
+            return
+        yield _document(data)
         data.clear()
+
+
+def _stream(events, on_text):
+    """Deltas are previews only. Require the full terminal Responses payload."""
+    identity = {}
+    for event in events:
         kind = event.get("type")
         if (
             not isinstance(kind, str)
@@ -69,10 +75,11 @@ def _stream(response, on_text):
                 if item.get("status") != kind.removeprefix("response."):
                     raise ModelError("invalid_response")
                 return item
+    raise ModelError("incomplete_stream")
 
 
 class Transport:
-    def __init__(self, *, url, api_key):
+    def __init__(self, *, url, api_key, suffix="/responses"):
         if not isinstance(url, str) or not url.isprintable() or " " in url:
             raise ValueError("invalid endpoint")
         endpoint = urlsplit(url)
@@ -84,10 +91,11 @@ class Transport:
             or endpoint.port == 0
             or "?" in url
             or "#" in url
-            or not endpoint.path.rstrip("/").endswith("/responses")
+            or suffix not in {"/responses", "/chat/completions"}
+            or not endpoint.path.rstrip("/").endswith(suffix)
             or not (endpoint.scheme == "https" or (local and endpoint.scheme == "http"))
         ):
-            raise ValueError("expected a full HTTPS Responses endpoint or a local loopback URL")
+            raise ValueError("expected a full HTTPS model endpoint or a local loopback URL")
         if (
             not isinstance(api_key, str)
             or not api_key.strip()
@@ -98,7 +106,7 @@ class Transport:
         self._endpoint = endpoint
         self._key = api_key.strip()
 
-    def post(self, request, *, timeout, on_text=None):
+    def post(self, request, *, timeout, on_text=None, decode_stream=_stream):
         if type(request.get("stream")) is not bool:
             raise ValueError("stream must be a boolean")
         body = json.dumps(request, ensure_ascii=False, allow_nan=False).encode()
@@ -112,7 +120,7 @@ class Transport:
             if response.status != 200:
                 raise ModelError("http_error", response.status)
             if request["stream"]:
-                return _stream(response, on_text)
+                return decode_stream(_events(response), on_text)
             return _document(response.read(_MAX_DOCUMENT + 1))
         except TimeoutError:
             raise ModelError("timeout") from None
@@ -120,3 +128,30 @@ class Transport:
             raise ModelError("network_error") from None
         finally:
             conn.close()
+
+
+class RemoteModel(Model):
+    """Common profile settings for independent requests."""
+
+    suffix: str
+
+    def __init__(self, *, url, model, api_key, reasoning_effort=None):
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("expected a model ID")
+        if reasoning_effort is not None and (
+            not isinstance(reasoning_effort, str) or not reasoning_effort.strip()
+        ):
+            raise ValueError("invalid reasoning effort")
+        self._transport = Transport(url=url, api_key=api_key, suffix=self.suffix)
+        self.model = model.strip()
+        self.reasoning_effort = reasoning_effort
+        self.endpoint_sha256 = hashlib.sha256(url.encode()).hexdigest()
+
+    @classmethod
+    def from_env(cls):
+        return cls(
+            url=os.environ["OSMEMORY_API_URL"],
+            model=os.environ["OSMEMORY_MODEL"],
+            api_key=os.environ["OSMEMORY_API_KEY"],
+            reasoning_effort=os.environ.get("OSMEMORY_REASONING_EFFORT"),
+        )

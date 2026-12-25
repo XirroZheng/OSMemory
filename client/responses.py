@@ -1,10 +1,7 @@
 """Stateless Responses adapter. Only the caller of turn owns tool continuations."""
 
-import hashlib
-import os
-
-from .model import Model, ModelError, ToolCall, Turn
-from .transport import Transport
+from .model import ModelError, ToolCall, Turn
+from .transport import RemoteModel
 
 
 def _parse(response):
@@ -58,29 +55,9 @@ def _parse(response):
     return Turn(model, "".join(text), tuple(calls), usage, tuple(items) if calls else None)
 
 
-class Responses(Model):
+class Responses(RemoteModel):
+    suffix = "/responses"
     protocol = "responses"
-
-    def __init__(self, *, url, model, api_key, reasoning_effort=None):
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError("expected a model ID")
-        if reasoning_effort is not None and (
-            not isinstance(reasoning_effort, str) or not reasoning_effort.strip()
-        ):
-            raise ValueError("invalid reasoning effort")
-        self._transport = Transport(url=url, api_key=api_key)
-        self.model = model.strip()
-        self.reasoning_effort = reasoning_effort
-        self.endpoint_sha256 = hashlib.sha256(url.encode()).hexdigest()
-
-    @classmethod
-    def from_env(cls):
-        return cls(
-            url=os.environ["OSMEMORY_API_URL"],
-            model=os.environ["OSMEMORY_MODEL"],
-            api_key=os.environ["OSMEMORY_API_KEY"],
-            reasoning_effort=os.environ.get("OSMEMORY_REASONING_EFFORT"),
-        )
 
     def turn(
         self, prompt, *, timeout, instructions=None, tools=(), history=(), stream=False, on_text=None

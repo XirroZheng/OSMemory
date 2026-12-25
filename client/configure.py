@@ -58,11 +58,11 @@ def credentials(name):
 
 
 def main():
-    from .responses import Responses
+    from . import adapter
 
     parser = argparse.ArgumentParser(description="配置 OS Memory 模型客户端，不发起网络请求")
     parser.add_argument("name", nargs="?", default="main", help="配置名，默认 main")
-    parser.add_argument("--url", help="完整 Responses 端点。指定此项时重新输入密钥")
+    parser.add_argument("--url", help="完整 Responses 或 Chat Completions 端点。指定此项时重新输入密钥")
     parser.add_argument("--model", help="模型 ID。更新已有配置时可单独修改此项")
     parser.add_argument("--reasoning-effort", help="设置推理强度，如 high。使用 default 清除显式设置")
     args = parser.parse_args()
@@ -81,14 +81,14 @@ def main():
                 "覆盖此配置并重新绑定密钥？[y/N] "
             ).strip().lower() != "y":
                 return
-            url = (args.url or input("完整 HTTPS 地址（以 /responses 结尾）> ")).strip()
+            url = (args.url or input("完整 HTTPS 地址（以 /responses 或 /chat/completions 结尾）> ")).strip()
             model = (args.model or input("模型 ID > ")).strip()
             with warnings.catch_warnings():
                 warnings.simplefilter("error", GetPassWarning)
                 key = getpass("API Key（输入不显示）> ").strip()
         if effort == "default":
             effort = None
-        Responses(url=url, model=model, api_key=key, reasoning_effort=effort)
+        adapter(url)(url=url, model=model, api_key=key, reasoning_effort=effort)
         config = {"url": url, "model": model}
         if effort is not None:
             config["reasoning_effort"] = effort

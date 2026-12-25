@@ -1,6 +1,6 @@
 # 模型接口和 Responses 客户端
 
-[模型接口](model.py)只约定单轮输入、正文、工具调用和用量。L5 提供[只读工具](../interface/README.md)，不依赖模型名、HTTP 或服务商。内置 [Responses](responses.py) 适配器对所有模型使用同一协议。仅提供其他协议的后端需要另写 `Model.turn` 适配器。纯文本决策要求模型能返回文本，多轮查询还需要模型支持函数调用。
+[模型接口](model.py)只约定单轮输入、正文、工具调用和用量。L5 提供[只读工具](../interface/README.md)，不依赖模型名、HTTP 或服务商。[Responses](responses.py) 支持多轮工具调用。[Chat Completions](chat.py) 提供独立文本决策，支持普通 JSON 和流式正文，不接受工具或历史续接。其他协议需要另写 `Model.turn` 适配器。纯文本决策要求模型能返回文本，多轮查询还需要模型支持函数调用。
 
 ## 配置
 
@@ -16,6 +16,12 @@
 - `main` 是默认配置名。换端点需要重新输入密钥，旧 Chat Completions 地址不会自动改写。配置存于 `~/.config/osmemory/`，目录权限 700，地址、模型和可选推理强度存入 `main.json`，绑定该地址的密钥明文存入 `main.key`，文件权限均为 600。命令不访问网络，保存成功只说明本地格式正确。
 - 在同一 Responses 端点切换模型可用 `.venv/bin/python -B -m client.configure main --model MODEL_ID --reasoning-effort default`。`default` 清除显式推理强度。临时覆盖可用 `load_model("main", model="MODEL_ID")`。
 - `Responses.from_env()` 只读 `OSMEMORY_API_URL`、`OSMEMORY_MODEL`、`OSMEMORY_API_KEY` 和可选的 `OSMEMORY_REASONING_EFFORT`。不会从其他来源寻找凭据。密钥不要写进命令行、仓库或实验日志。
+
+配置加载时按完整 URL 路径选择适配器。用新的配置名测试不同通道，保留 main。在 ECS 用隐藏输入绑定对应分组的密钥。流式 Chat 需要正文、稳定的返回模型名、正常 stop 和 [DONE]，不完整的回答不计入决策。客户端不会自动改用其他模型或协议。
+
+~~~bash
+.venv/bin/python -B -m client.configure pilot --url https://example.org/v1/chat/completions --model MODEL_ID
+~~~
 
 ## 会话边界
 
