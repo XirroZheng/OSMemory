@@ -3,9 +3,11 @@
 import argparse
 import json
 import random
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from itertools import product
+from itertools import combinations, product
 from pathlib import Path
+from statistics import mean
 
 from client import load_model
 from retrieval.tuning import aggregate
@@ -25,7 +27,7 @@ from .online import (
     save,
     source_bank,
 )
-from .paired import paired
+from .paired import interval, paired
 from .protocol import config_id, digest, rank
 from .scoring import write_csv
 from .services import SERVICES
@@ -63,8 +65,12 @@ def inputs(folders, bank):
 
 def requests(profiles):
     settings = {(m.protocol, m.endpoint_sha256, m.reasoning_effort) for m in profiles.values()}
-    if len(settings) != 1 or len({m.model for m in profiles.values()}) != len(profiles):
-        raise ValueError("use distinct models on a common protocol, endpoint and effort")
+    if (
+        len(settings) != 1
+        or any(m.protocol != "chat_completions" for m in profiles.values())
+        or len({m.model for m in profiles.values()}) != len(profiles)
+    ):
+        raise ValueError("use distinct models on a common protocol (Chat Completions), endpoint and effort")
     return {
         name: {
             "protocol": m.protocol,
@@ -147,6 +153,79 @@ def score(choices, pairs, folders):
         }
 
 
+def disagreement(left, right=None):
+    """Unordered within-condition pairs, or all pairs across two conditions."""
+    pairs = combinations(left, 2) if right is None else product(left, right)
+    return mean(a != b for a, b in pairs)
+
+
+def effect(changes):
+    """Exact service-stratified resampling, keeping both trajectories and all passes together."""
+    groups = [
+        [sum(x for (s, t, _), x in changes.items() if s == service and t == task) for task in TEST]
+        for service in SERVICES
+    ]
+    scale = 100 / (len(changes) * len(PASSES))
+    return [round(n * scale, 2) for n in (sum(changes.values()), *interval(groups))]
+
+
+def summary(rows):
+    """Estimate the value of history separately from repeated-decision variation."""
+    if any(r["choice"] is None for r in rows):
+        return {"failed": sum(r["choice"] is None for r in rows)}
+    cases = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        cases[r["profile"], r["arm"]][r["service"], r["task"], r["seed"]].append(r)
+    models = sorted({p for p, _ in cases})
+    gains = {}
+    results = {}
+    for name in models:
+        baseline = cases[name, "current"]
+        for arm in ARMS:
+            group = cases[name, arm]
+            corrections, regressions, switched, within, excess = [], [], [], [], []
+            changes = {}
+            following = conflicts = errors_in_conflict = 0
+            for key, trials in group.items():
+                a, b = baseline[key], trials
+                if any(sorted(r["pass"] for r in rs) != list(PASSES) for rs in (a, b)):
+                    raise ValueError("incomplete repeat group")
+                x, y = ([r["choice"] for r in rs] for rs in (a, b))
+                changes[key] = sum(r["error"] for r in a) - sum(r["error"] for r in b)
+                if b[0]["current"] != b[0]["history"]:
+                    conflicts += len(b)
+                    errors_in_conflict += sum(r["error"] for r in b)
+                    following += sum(r["choice"] == r["history"] for r in b)
+                within.append(disagreement(y))
+                if arm != "current":
+                    switched.append(disagreement(x, y))
+                    excess.append(switched[-1] - (disagreement(x) + within[-1]) / 2)
+                    # Average over all pairs; independent calls have no shared model seed.
+                    corrections.append(mean(i["error"] > j["error"] for i, j in product(a, b)))
+                    regressions.append(mean(i["error"] < j["error"] for i, j in product(a, b)))
+            item = results[f"{name}/{arm}"] = {
+                "errors": sum(r["error"] for rs in group.values() for r in rs),
+                "unstable": sum(u > 0 for u in within),
+                "within": mean(within),
+                "follow_history": following,
+                "conflicts": conflicts,
+                "errors_in_conflict": errors_in_conflict,
+            }
+            if arm != "current":
+                item.update(
+                    gain_pp=effect(changes),
+                    switch=mean(switched),
+                    excess=mean(excess),
+                    corrected=mean(corrections),
+                    introduced=mean(regressions),
+                )
+            if arm == "repeat":
+                gains[name] = changes
+    for a, b in combinations(models, 2):
+        results[f"{a}-{b}"] = effect({k: x - gains[b][k] for k, x in gains[a].items()})
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("infer", "score"))
@@ -168,7 +247,7 @@ def main():
     rows = list(score(choices, pairs, args.folders))
     for service in SERVICES:
         write_csv(service, args.output / f"{service}.csv", [r for r in rows if r["service"] == service])
-    print(len(rows), "decisions,", sum(r["choice"] is None for r in rows), "failed")
+    print(json.dumps(summary(rows), indent=2))
 
 
 if __name__ == "__main__":

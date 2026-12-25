@@ -40,4 +40,45 @@ class ReplayTests(TestCase):
         self.clients["a"].protocol = "responses"
         with self.assertRaisesRegex(ValueError, "common protocol"):
             run(self.folder, self.queries, self.clients)
+        self.clients["b"].protocol = "responses"
+        with self.assertRaisesRegex(ValueError, "Chat Completions"):
+            run(self.folder, self.queries, self.clients)
         self.clients["a"].complete_text.assert_not_called()
+
+    def test_instability_is_not_a_response_to_history(self):
+        from .replay import disagreement
+
+        self.assertEqual(disagreement([1, 1, 1]), 0)
+        self.assertEqual(disagreement([1, 2, 1]), 2 / 3)
+        self.assertEqual(disagreement([1, 2, 1], [1, 1, 2]), 4 / 9)
+
+    def test_effect_keeps_repeated_decisions_paired(self):
+        from .replay import ARMS, SERVICES, TEST, summary
+
+        rows = [
+            {
+                "service": s,
+                "task": t,
+                "profile": p,
+                "seed": b,
+                "pass": i,
+                "arm": a,
+                "current": 1,
+                "history": 2,
+                "choice": 2 if p == "a" and a == "repeat" else 1,
+                "error": int(not (p == "a" and a == "repeat")),
+            }
+            for s in SERVICES
+            for t in TEST
+            for p in ("a", "b")
+            for b in (1, 2)
+            for i in PASSES
+            for a in ARMS
+        ]
+        result = summary(rows)
+        self.assertEqual(result["a-b"], [100, 100, 100])
+        self.assertEqual(result["a/repeat"]["excess"], 1)
+        self.assertEqual(result["b/repeat"]["gain_pp"], [0, 0, 0])
+        self.assertEqual(result["a/repeat"]["follow_history"], 108)
+        rows[0]["choice"] = None
+        self.assertEqual(summary(rows), {"failed": 1})
