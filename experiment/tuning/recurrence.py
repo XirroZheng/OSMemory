@@ -38,7 +38,7 @@ from .search import describe, values
 from .services import SERVICES
 
 ARMS = ("current", "fixed", "untried")
-TRANSPORT_WAITS = [30, 120, 300]
+TRANSPORT_WAITS = [5, 15, 30, 60]
 
 
 def history(arm, task, table, labels, seen):
@@ -96,7 +96,7 @@ def episode(folder, task, plan, sources, table, take, clients=None):
     models = plan["models"]
     paths = {f"{p}.{a}": (p, a) for p, a in product(sorted(models), ARMS)}
     routes = {key: [] for key in paths}
-    deploy = {}
+    deploy, failures = {}, {}
     with ThreadPoolExecutor(max_workers=4) as pool:
         for step in range(1, STEPS + 2):
             final = step > STEPS
@@ -104,6 +104,8 @@ def episode(folder, task, plan, sources, table, take, clients=None):
             random.Random(seed + 50 + step).shuffle(order)
             jobs = {}
             for key in order:
+                if key in failures:
+                    continue
                 profile, arm = paths[key]
                 own = read(case / key, service, task) if step > 1 else []
                 trials = initial + [s for s in own if s.trial.block < step]
@@ -115,19 +117,26 @@ def episode(folder, task, plan, sources, table, take, clients=None):
                 client = clients[profile] if clients is not None else None
                 jobs[key] = pool.submit(decide, case / f"{key}-{step}.json", query, models[profile], client)
             choices = {key: job.result() for key, job in jobs.items()}
-            if None in choices.values():
-                raise RuntimeError("incomplete model decision after retry")
-            if final:
-                deploy = choices
-            else:
-                for key, choice in choices.items():
+            for key, choice in choices.items():
+                if choice is None:
+                    failures[key] = step
+                elif final:
+                    deploy[key] = choice
+                else:
                     take(step, task, rate, burst, choice, seed + step, root=case / key)
                     routes[key].append(choice)
 
     # The rule consumes no model calls. Only its selected configurations enter the blind pool.
     order = restrict_candidates(table, table, rank=rank)
     rule = [i for i in order.rows if i != start][:STEPS]
-    lock = {"start": start, "tried": routes, "deploy": deploy, "rule": rule, "winner": order.winner}
+    lock = {
+        "start": start,
+        "tried": routes,
+        "deploy": deploy,
+        "failures": failures,
+        "rule": rule,
+        "winner": order.winner,
+    }
     path = case / "deployment.json"
     if clients is not None:
         save(path, lock)
@@ -146,15 +155,17 @@ def outcomes(case, lock, groups):
     start = lock["start"]
     for key, route in (lock["tried"] | {"rule.top4": lock["rule"]}).items():
         profile, arm = key.split(".")
+        identity = {"task": task, "profile": profile, "arm": arm, "failed_at": lock["failures"].get(key)}
+        if identity["failed_at"]:
+            yield identity
+            continue
         own = groups.get(case / key, ())
-        chosen = lock["deploy"].get(key, lock["winner"])
+        chosen = lock["winner"] if key == "rule.top4" else lock["deploy"][key]
         best = min([start, *route], key=lambda i: rank(scores[i]))
         latency = [scores[i]["p99_ms"] for i in route]
         current = min([*groups[case / "start"], *own], key=lambda s: displayed_rank(s.trial.metrics))
         yield {
-            "task": task,
-            "profile": profile,
-            "arm": arm,
+            **identity,
             "start": start,
             **{f"step{j}": i for j, i in enumerate(route, 1)},
             "worst_ms": max(latency),
@@ -174,7 +185,7 @@ def outcomes(case, lock, groups):
             "current_min": config_id(current.trial.settings) if own else None,
             **{
                 f"vs_{a}": compare(scores[chosen], scores[lock["deploy"][f"{profile}.{a}"]])
-                if own
+                if f"{profile}.{a}" in lock["deploy"]
                 else None
                 for a in ARMS
             },
@@ -205,10 +216,12 @@ def audit(folder, bank):
     rows = []
     for task, lock, groups, windows in reconstruct(folder, env, plan["tasks"], replay):
         case = folder / task
+        offset = 0
         for step in range(1, STEPS + 2):
-            offset = (step - 1) * len(lock["tried"])
             for key in lock["tried"]:
-                check_decision(case / f"{key}-{step}.json", windows[offset][1], windows[offset + 1][0])
+                if lock["failures"].get(key, step) >= step:
+                    check_decision(case / f"{key}-{step}.json", windows[offset][1], windows[offset + 1][0])
+            offset += sum(len(route) >= step for route in lock["tried"].values())
         rows.extend(outcomes(case, lock, groups))
     return env["service"], rows
 
@@ -217,6 +230,8 @@ def paired_ratio(groups):
     """Bootstrap whole service/workload switches. Each value is one model-averaged log ratio."""
     rng = random.Random(86000)
     n = sum(map(len, groups))
+    if not n:
+        return None
     draws = sorted(sum(sum(rng.choices(group, k=len(group))) for group in groups) / n for _ in range(20000))
     return [round(exp(x), 4) for x in (sum(map(sum, groups)) / n, draws[499], draws[19499])]
 
@@ -229,38 +244,54 @@ def summary(rows):
     if len(paths) != len(rows) or len(rows) != len(cases) * (len(ARMS) * len(models) + 1):
         raise ValueError("expected one route per service, switch, model and condition")
 
+    complete = {
+        (s, t): [m for m in models if all(not paths[s, t, m, a].get("failed_at") for a in ARMS)]
+        for s, t in cases
+    }
+    pairs = [(s, t, m) for (s, t), group in complete.items() for m in group]
+
+    def ratio(logs):
+        return round(exp(fmean(logs)), 4) if logs else None
+
     def comparison(ref):
-        def ratios(service, task, model, field):
-            a = paths[service, task, model, "untried"]
-            b = paths[service, task, "rule" if ref == "top4" else model, ref]
+        def contrast(s, t, m, field="worst_ms"):
+            a = paths[s, t, m, "untried"]
+            b = paths[s, t, "rule" if ref == "top4" else m, ref]
             return log(a[field] / b[field])
 
-        def estimate(service, task, field):
-            return fmean(ratios(service, task, m, field) for m in models)
+        def switches(service, field="worst_ms", minimum=1):
+            return [
+                fmean(contrast(service, t, m, field) for m in complete[service, t])
+                for t in TEST
+                if len(complete[service, t]) >= minimum
+            ]
 
-        groups = [[estimate(s, t, "worst_ms") for t in TEST] for s in SERVICES]
+        groups = [switches(s) for s in SERVICES]
         fields = ["geomean_ms", "p99_ms"]
         if ref != "top4":
             fields.append("observed_worst_ms")
         return {
             "worst_ratio_and_ci": paired_ratio(groups),
+            "all_models_ratio_and_ci": paired_ratio([switches(s, minimum=len(models)) for s in SERVICES]),
             "worst_ratio_by_model": {
-                m: round(exp(fmean(ratios(s, t, m, "worst_ms") for s, t in cases)), 4) for m in models
+                m: ratio([contrast(s, t, m) for s, t in cases if m in complete[s, t]]) for m in models
             },
-            "worst_ratio_by_service": {
-                s: round(exp(fmean(g)), 4) for s, g in zip(SERVICES, groups, strict=True)
-            },
-            "secondary_ratios": {
-                k: round(exp(fmean(estimate(s, t, k) for s, t in cases)), 4) for k in fields
-            },
+            "worst_ratio_by_service": {s: ratio(g) for s, g in zip(SERVICES, groups, strict=True)},
+            "secondary_ratios": {k: ratio([x for s in SERVICES for x in switches(s, k)]) for k in fields},
             "deployment": Counter(
-                r["vs_rule" if ref == "top4" else "vs_" + ref] for r in rows if r["arm"] == "untried"
+                paths[s, t, m, "untried"]["vs_rule" if ref == "top4" else "vs_" + ref] for s, t, m in pairs
             ),
         }
 
     result = {ref: comparison(ref) for ref in ("fixed", "current", "top4")}
+    result["coverage"] = {
+        "switches": sum(bool(g) for g in complete.values()),
+        "all_models": sum(len(g) == len(models) for g in complete.values()),
+        "pairs_by_model": {m: sum(m in g for g in complete.values()) for m in models},
+        "failed_paths": Counter(f"{r['profile']}.{r['arm']}" for r in rows if r.get("failed_at")),
+    }
     for arm in ARMS:
-        selected = [r for r in rows if r["arm"] == arm]
+        selected = [paths[s, t, m, arm] for s, t, m in pairs]
         result["counts/" + arm] = {
             "paths": len(selected),
             "trial_violations": sum(r["violations"] for r in selected),

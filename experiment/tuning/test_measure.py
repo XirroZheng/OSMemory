@@ -224,7 +224,7 @@ class LiveTests(TestCase):
         with self.assertRaisesRegex(ValueError, "decision replay"):
             online.episode(out, task, plan, sources, replay, None)
 
-    def test_live_recurrence_isolates_models_and_trials_and_replays_all_decisions(self):
+    def run_recurrence(self, failures=()):
         from . import recurrence as r
         from .protocol import TRAIN
         from .test_decision import CAP, samples
@@ -237,7 +237,6 @@ class LiveTests(TestCase):
         case = out / task
         sources = grouped("sources", TRAIN)
         past = grouped("matrix", [task])
-        labels = online.menu_labels(self.args.seed)
 
         def model(name, reverse):
             def answer(prompt, **kwargs):
@@ -270,10 +269,48 @@ class LiveTests(TestCase):
             self.assertEqual((case / "deployment.json").exists(), root == case / "blind")
             take(*args, root=root, **kwargs)
 
-        with patch.object(measure.time, "sleep"), measure.live(self.args) as take:
+        def decide(path, query, request, client):
+            if path.stem in failures:
+                client = Mock()
+                client.complete_text.side_effect = ModelError("http_error", 400)
+            return online.decide(path, query, request, client)
+
+        with (
+            patch.object(r, "decide", decide),
+            patch.object(measure.time, "sleep"),
+            measure.live(self.args) as take,
+        ):
             online.save(out / "plan.json", plan)
             lock = r.episode(out, task, plan, sources, past[task], execute, clients)
+        self.enterContext(patch.object(r, "study", return_value=(plan, sources, past, {})))
+        return case, lock, clients
 
+    def test_failed_request_stops_only_its_route_and_keeps_the_attempts(self):
+        from . import recurrence as r
+
+        case, lock, _ = self.run_recurrence({"first.fixed-2", "second.untried-5"})
+        self.assertEqual(lock["failures"], {"first.fixed": 2, "second.untried": 5})
+        self.assertEqual(len(lock["tried"]["first.fixed"]), 1)
+        self.assertFalse((case / "first.fixed-3.json").exists())
+        self.assertEqual(len(lock["deploy"]), 4)
+        _, rows = r.audit(case.parent, None)
+        records = {row["profile"] + "." + row["arm"]: row for row in rows}
+        self.assertIsNone(records["first.current"]["vs_fixed"])
+        self.assertEqual(records["second.untried"]["failed_at"], 5)
+        self.assertNotIn("deploy", records["first.fixed"])
+        failed = case / "first.fixed-2.json"
+        data = json.loads(failed.read_text())
+        data["attempts"][-1]["reply"]["seconds"] = 10000
+        failed.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            r.audit(case.parent, None)
+
+    def test_live_recurrence_isolates_models_and_trials_and_replays_all_decisions(self):
+        from . import recurrence as r
+
+        case, lock, clients = self.run_recurrence()
+        out, task = case.parent, case.name
+        labels = online.menu_labels(self.args.seed)
         self.assertEqual(len(lock["tried"]), 6)
         self.assertNotEqual(lock["tried"]["first.current"], lock["tried"]["second.current"])
         initial = online.read(case / "start", "redis", task)
@@ -304,16 +341,15 @@ class LiveTests(TestCase):
         blind = online.read(case / "blind", "redis", task)
         candidates = {lock["start"], *lock["rule"]}.union(*lock["tried"].values())
         self.assertEqual(len(blind), 5 * len(candidates))
-        with patch.object(r, "study", return_value=(plan, sources, past, {})):
-            service, rows = r.audit(out, None)
-            self.assertEqual((service, len(rows)), ("redis", 7))
-            self.assertTrue(all(row["worst_ms"] == 2 and row["losses"] == 0 for row in rows))
-            secret = case / "first.untried-2.json"
-            record = json.loads(secret.read_text())
-            record["evidence"]["source"][0]["config"] = lock["start"]
-            secret.write_text(json.dumps(record))
-            with self.assertRaisesRegex(ValueError, "decision replay"):
-                r.audit(out, None)
+        service, rows = r.audit(out, None)
+        self.assertEqual((service, len(rows)), ("redis", 7))
+        self.assertTrue(all(row["worst_ms"] == 2 and row["losses"] == 0 for row in rows))
+        secret = case / "first.untried-2.json"
+        record = json.loads(secret.read_text())
+        record["evidence"]["source"][0]["config"] = lock["start"]
+        secret.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "decision replay"):
+            r.audit(out, None)
 
     def test_all_targets_are_held_out_and_balanced(self):
         previous = {
@@ -433,6 +469,21 @@ class PairedTests(TestCase):
         self.assertEqual(report["top4"]["deployment"], {"tie": 48})
         with self.assertRaisesRegex(ValueError, "route"):
             r.summary(rows[:-1])
+
+        rows[0]["failed_at"] = 2
+        report = r.summary(rows)
+        self.assertEqual(report["coverage"]["pairs_by_model"], {"a": 23, "b": 24})
+        self.assertEqual(report["coverage"]["all_models"], 23)
+        self.assertEqual(report["fixed"]["worst_ratio_and_ci"][0], round(0.5 ** (23 / 24), 4))
+        self.assertEqual(report["fixed"]["all_models_ratio_and_ci"], [0.5] * 3)
+        self.assertEqual(report["counts/untried"]["paths"], 47)
+        for row in rows:
+            if row["profile"] == "a" and row["arm"] == "current":
+                row["failed_at"] = 1
+        report = r.summary(rows)
+        self.assertIsNone(report["fixed"]["all_models_ratio_and_ci"])
+        self.assertIsNone(report["fixed"]["worst_ratio_by_model"]["a"])
+        self.assertEqual(report["top4"]["deployment"], {"tie": 24})
 
     def test_interval_resamples_switches_within_service(self):
         self.assertEqual(paired.interval([[2, 2], [-1, -1]]), (2, 2))
