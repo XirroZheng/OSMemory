@@ -7,7 +7,7 @@ from .run import Budget, ask
 __all__ = ["Budget", "Model", "ModelError", "Responses", "ToolCall", "Turn", "ask", "load_model"]
 
 
-def load_model(name="main", *, model=None, reasoning_effort=None) -> Model:
+def load_model(name=None, *, model=None, reasoning_effort=None) -> Model:
     """Keep endpoint selection and credentials outside L5 and the experiment."""
     from .configure import credentials
 

@@ -12,12 +12,17 @@ from tempfile import NamedTemporaryFile
 
 
 def _paths(name, *, create=False):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
-        raise ValueError("配置名只能包含英文字母、数字、下划线和短横线，并以字母或数字开头")
     folder = Path.home() / ".config" / "osmemory"
     if create:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     _private(folder, stat.S_ISDIR)
+    if name is None:
+        try:
+            name = _read(folder / "default")["profile"]
+        except FileNotFoundError:
+            name = "main"
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
+        raise ValueError("配置名只能包含英文字母、数字、下划线和短横线，并以字母或数字开头")
     return folder / f"{name}.json", folder / f"{name}.key"
 
 
@@ -61,7 +66,7 @@ def main():
     from .responses import Responses
 
     parser = argparse.ArgumentParser(description="配置 OS Memory 模型客户端，不发起网络请求")
-    parser.add_argument("name", nargs="?", default="main", help="配置名，默认 main")
+    parser.add_argument("name", nargs="?", help="配置名，省略时使用本机默认配置")
     parser.add_argument("--url", help="完整 Responses 端点。指定此项时重新输入密钥")
     parser.add_argument("--model", help="模型 ID。更新已有配置时可单独修改此项")
     parser.add_argument("--reasoning-effort", help="设置推理强度，如 high。使用 default 清除显式设置")
@@ -71,7 +76,7 @@ def main():
         effort = args.reasoning_effort
         update = profile.exists() and args.url is None and (args.model is not None or effort is not None)
         if update:
-            url, model, key, previous = credentials(args.name)
+            url, model, key, previous = credentials(profile.stem)
             if args.model is not None:
                 model = args.model.strip()
             if effort is None:
@@ -95,7 +100,7 @@ def main():
         if not update:
             _write(secret, {"url": url, "api_key": key})
         _write(profile, config)
-        print(f"已保存配置 {args.name}，尚未调用模型服务。")
+        print(f"已保存配置 {profile.stem}，尚未调用模型服务。")
     except (GetPassWarning, EOFError, KeyboardInterrupt):
         parser.exit(1, "输入已取消或终端无法隐藏密钥，请在 Linux 交互终端运行。\n")
     except (OSError, KeyError, TypeError, AttributeError, ValueError):

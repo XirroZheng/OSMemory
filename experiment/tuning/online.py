@@ -244,7 +244,7 @@ def main():
     p.add_argument("--load", type=Path, required=True)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--expected-model", required=True)
-    p.add_argument("--profile", default="main")
+    p.add_argument("--profile", help="Model profile (default: local selection)")
     args = p.parse_args()
     args.binary, args.load = args.binary.absolute(), args.load.resolve(strict=True)
     args.output = args.output.resolve()

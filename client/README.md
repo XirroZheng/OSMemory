@@ -13,7 +13,8 @@
 
 [2026 年 12 月 14 日的官方更新](https://api-docs.deepseek.com/zh-cn/updates/)将 `deepseek-flash` 指向 DeepSeek-V4.1-Flash-1214。该名称会随服务升级。复核实验时应同时记录调用日期、请求名、响应名和当日官方版本说明。
 
-- `main` 是默认配置名。换端点需要重新输入密钥，旧 Chat Completions 地址不会自动改写。配置存于 `~/.config/osmemory/`，目录权限 700，地址、模型和可选推理强度存入 `main.json`，绑定该地址的密钥明文存入 `main.key`，文件权限均为 600。命令不访问网络，保存成功只说明本地格式正确。
+- 配置存于 `~/.config/osmemory/`，目录权限 700，文件权限 600。每个配置由同名的 `.json` 和 `.key` 组成。前者保存地址、模型和可选推理强度，后者明文保存绑定该地址的密钥。换端点需要重新输入密钥。配置命令不访问网络。
+- `load_model()`、配置命令和调优命令在省略配置名时读取该目录下的 `default` 文件。例如 `{"profile": "deepseek"}` 选用已有的 `deepseek` 配置。文件不存在时使用 `main`。显式指定的名称优先。指定的配置缺失时会报错。
 - 在同一 Responses 端点切换模型可用 `.venv/bin/python -B -m client.configure main --model MODEL_ID --reasoning-effort default`。`default` 清除显式推理强度。临时覆盖可用 `load_model("main", model="MODEL_ID")`。
 - `Responses.from_env()` 只读 `OSMEMORY_API_URL`、`OSMEMORY_MODEL`、`OSMEMORY_API_KEY` 和可选的 `OSMEMORY_REASONING_EFFORT`。不会从其他来源寻找凭据。密钥不要写进命令行、仓库或实验日志。
 
@@ -27,7 +28,7 @@
 
 ## 发起一次只读问答
 
-下面的示例读取配置文件 main。使用临时环境变量时，将代码中的 `load_model("main")` 改为 `Responses.from_env()`，另导入 `from client import Responses`。示例只授权当前 cgroup 的 `cpu.max`。运行到 `ask` 时会调用配置的模型服务，可能计费。问题、工具描述、调用参数以及获准的观测结果可能发给服务商。工具隐藏目标元数据中的主机和实例 ID，原始值仍需由宿主筛选。不要直接授权整个参数目录用于外部调用。
+下面的示例读取本机默认配置。使用临时环境变量时，将代码中的 `load_model()` 改为 `Responses.from_env()`，另导入 `from client import Responses`。示例只授权当前 cgroup 的 `cpu.max`。运行到 `ask` 时会调用配置的模型服务，可能计费。问题、工具描述、调用参数以及获准的观测结果可能发给服务商。工具隐藏目标元数据中的主机和实例 ID，原始值仍需由宿主筛选。不要直接授权整个参数目录用于外部调用。
 
 ```bash
 .venv/bin/python -B - <<'PY'
@@ -48,7 +49,7 @@ api = MemoryInterface(
     scope=target["scope"], instance_id=target["instance_id"],
     parameter_ids=[key], sources=sources, operations=["observe"],
 )
-model = load_model("main")
+model = load_model()
 result = ask(
     model, "请读取 linux.cgroup.cpu.max，引用原始值和采样时间，说明它代表什么。",
     tools=Tools(api), stream=True, expected_model=model.model,
@@ -75,7 +76,7 @@ api = MemoryInterface(
     parameter_ids=[key], operations=["retrieve", "get_snapshot", "compare", "get_context_at"],
 )
 result = ask(
-    load_model("main"),
+    load_model(),
     "查找 linux.cgroup.cpu.max 发生变化的历史片段。核对两端原始值，给出快照 ID 和缺测情况。",
     tools=Tools(api), budget=Budget(max_rounds=5, max_calls=6),
 )
