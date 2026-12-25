@@ -15,6 +15,7 @@ from memory import MemoryReader
 from retrieval.tuning import aggregate
 
 from . import deployment, measure, online, paired
+from . import replay as replay_study
 from .protocol import BLOCKS, OBJECTIVE, config_id, trial_digest, workloads
 
 
@@ -186,6 +187,17 @@ class LiveTests(TestCase):
             patch.object(deployment, "TEST", (task,)),
             patch.object(deployment, "source_bank", return_value=(sources, source_env)),
         ):
+            with (
+                patch.object(replay_study, "TEST", (task,)),
+                patch.object(replay_study, "source_bank", return_value=(sources, source_env)),
+                patch.object(replay_study, "read", wraps=online.read) as reads,
+            ):
+                queries = replay_study.inputs([out], out)
+                reads.assert_called_once_with(case / "search", "redis", task)
+                for (*_, arm), (text, allowed, evidence) in queries.items():
+                    self.assertEqual(text, arms[arm]["prompt"])
+                    self.assertEqual(evidence, arms[arm]["evidence"])
+                    self.assertEqual(len(allowed), 5)
             _, results = deployment.audit(out, None)
             self.assertEqual(len(results), 8)
             self.assertTrue(all(r["passing_windows"] == 5 for r in results))

@@ -173,14 +173,18 @@ def retests(lock, seed):
             yield block, i, seed + 200 + block
 
 
+def menu_labels(seed):
+    order = list(range(len(GRID)))
+    random.Random(seed).shuffle(order)
+    return {i: f"A{j:02d}" for j, i in enumerate(order, 1)}
+
+
 def episode(root, task, plan, sources, take, client):
     service, cap = plan["service"], plan["cap"]
     seed = plan["seed"] + 1000 * TEST.index(task)
     predecessor, pct, burst = SWITCHES[task]
     rate = cap * pct // 100
-    order = list(range(len(GRID)))
-    random.Random(seed).shuffle(order)
-    labels = {i: f"A{j:02d}" for j, i in enumerate(order, 1)}
+    labels = menu_labels(seed)
     start = starting_configs(sources, SWITCHES)[task]
     prior = features(sources[predecessor])
     case = root / task

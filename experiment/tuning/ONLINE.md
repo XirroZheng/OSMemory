@@ -65,3 +65,21 @@ systemd-run --wait --pipe --collect -p Delegate=yes -p UMask=0077 \
 ~~~
 
 按服务生成包含种子的 CSV。汇总中的 corrected 和 introduced 分别表示 repeat 相对该行方法纠正和引入的误选数，reduction_pp 为前者减后者占所有轨迹的百分点，正值表示 repeat 占优。无可行参照时不输出区间。rule_near 有机会直接部署五项以外的配置，因此只汇报实际对比。
+
+## 跨模型终选诊断
+
+从上述两批的 L3 搜索库和来源库重新生成完全相同的四种提示。三个模型均使用同一 Chat Completions 端点、流式和默认推理参数。每份提示发起三次独立请求，分三遍随机交错，无其他轨迹或请求历史。预计 36 × 4 × 3 × 3 = 1,296 次决策。模型名按返回值核对，记录网关指纹。不中途调提示，不纳入既有试用。错误沿用一次相同提示重试，仍失败则单列。
+
+**主问题**　对同一模型，从 current 到 repeat 的部署误选率变化是否因模型而异。沿用五项内可行最优的 5% 带宽。先在轨迹内对三次请求取平均，再对同一服务与切换的两批平均。按服务分层重采样场景，模型间比较使用同一场景的增益差。分看两批方向。near 和 median 用于定位哪部分证据改变了决策。
+
+**稳定性**　对每条轨迹，同一提示三次回答两两比较，记不同配置的比例。跨条件取两组各三次回答的九个组合，扣除各自组内不一致率的平均值，估计超出自身波动的选择差异。按当前读数和五项历史中位数是否推荐同一配置分组，比较纠正与新增误选。冲突分组来自上轮的事后发现，不从这些旧轨迹宣称独立验证。
+
+使用原来的六个目录。协议切换和旧提示重放只检验在相同候选下的终选行为，未测模型独立探索。推理不读盲测，评分重建每个决定后再从原始五块复测取成绩。
+
+~~~bash
+umask 077
+.venv/bin/python -B -m experiment.tuning.replay infer "$D"/{1,2}-{redis,memcached,nginx} \
+    --sources "$S" --output "$OUT" --profiles gemini gpt deepseek
+.venv/bin/python -B -m experiment.tuning.replay score "$D"/{1,2}-{redis,memcached,nginx} \
+    --sources "$S" --output "$OUT"
+~~~
