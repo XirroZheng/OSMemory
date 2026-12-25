@@ -18,7 +18,6 @@ from .protocol import (
     GRID,
     OBJECTIVE,
     PATTERNS,
-    TRAIN,
     config_id,
     digest,
     rank,
@@ -50,15 +49,16 @@ def save(path, value):
         json.dump(value, file, sort_keys=True, allow_nan=False, indent=2)
 
 
-def source_bank(folder, service):
-    """Only the original source archive is eligible. No old target files are opened."""
+def source_bank(folder, service, *, stage="sources"):
+    """Open a single pinned past stage. Never consult other stores implicitly."""
     env = json.loads((folder / "environment.json").read_text())
-    if env["stage"] != "sources" or env["service"] != service or env["status"]:
+    if env["stage"] != stage or env["service"] != service or env["status"]:
         raise ValueError("expected a clean source archive for this service")
-    tables, actual = read_stage(folder, TRAIN, "sources", service, BLOCKS["sources"])
+    traffic = workloads(stage, env["cap"])
+    tables, actual = read_stage(folder, [w for w, _, _ in traffic], stage, service, BLOCKS[stage])
     if actual != env["trials"]:
         raise ValueError("source archive changed")
-    for name, rate, burst in workloads("sources", env["cap"]):
+    for name, rate, burst in traffic:
         if features(tables[name]) != {"service": service, "rate": rate, "burst": burst}:
             raise ValueError("wrong source traffic")
     return tables, env
@@ -166,6 +166,10 @@ def retests(lock, seed):
     """Each block shares a new traffic seed. One configuration gets just one outcome per block."""
     pool = set(lock["deploy"].values())
     pool.update(lock["tried"])
+    yield from retest_order(pool, seed)
+
+
+def retest_order(pool, seed):
     for block in BLOCK_IDS:
         configs = sorted(pool)
         random.Random(seed + 100 + block).shuffle(configs)
@@ -239,6 +243,41 @@ def episode(root, task, plan, sources, take, client):
     return lock
 
 
+def model_request(client):
+    return {
+        "expected_model": client.model,
+        "protocol": client.protocol,
+        "endpoint": client.endpoint_sha256,
+        "instructions": INSTRUCTIONS,
+        "effort": client.reasoning_effort,
+        "timeout": 90,
+        "stream": True,
+    }
+
+
+def requests(profiles):
+    settings = {(m.protocol, m.endpoint_sha256, m.reasoning_effort) for m in profiles.values()}
+    if (
+        len(settings) != 1
+        or any(m.protocol != "chat_completions" for m in profiles.values())
+        or len({m.model for m in profiles.values()}) != len(profiles)
+    ):
+        raise ValueError("use distinct models on a common protocol (Chat Completions), endpoint and effort")
+    return {name: model_request(client) for name, client in profiles.items()}
+
+
+def check_live(args, env):
+    here = json.loads((args.output / "environment.json").read_text())
+    if (
+        here["status"]
+        or any(here[k] != env[k] for k in ("kernel", "version", "seconds", "warm"))
+        or any(
+            here["sha256"][k] != env["sha256"][k] for k in ("services.py", "load.c", args.binary.name)
+        )
+    ):
+        raise ValueError("dirty workspace or incompatible source")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
@@ -257,15 +296,7 @@ def main():
     client = load_model(args.profile)
     if client.model != args.expected_model or not 0 < args.seed < 2**32 - 10000:
         p.error("unexpected model or seed")
-    request = {
-        "expected_model": client.model,
-        "protocol": client.protocol,
-        "endpoint": client.endpoint_sha256,
-        "instructions": INSTRUCTIONS,
-        "effort": client.reasoning_effort,
-        "timeout": 90,
-        "stream": True,
-    }
+    request = model_request(client)
     tasks = list(TEST)
     random.Random(args.seed).shuffle(tasks)
     plan = {
@@ -283,15 +314,7 @@ def main():
     args.output.mkdir()
     save(args.output / "plan.json", plan)
     with live(args) as take:
-        here = json.loads((args.output / "environment.json").read_text())
-        if (
-            here["status"]
-            or any(here[k] != env[k] for k in ("kernel", "version", "seconds", "warm"))
-            or any(
-                here["sha256"][k] != env["sha256"][k] for k in ("services.py", "load.c", args.binary.name)
-            )
-        ):
-            raise ValueError("dirty workspace or incompatible source")
+        check_live(args, env)
         for task in tasks:
             print("BEGIN", task, flush=True)
             episode(args.output, task, plan, sources, take, client)

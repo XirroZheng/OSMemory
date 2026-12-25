@@ -16,7 +16,6 @@ from .deployment import compare
 from .online import (
     ARMS,
     BLOCK_IDS,
-    INSTRUCTIONS,
     STEPS,
     TEST,
     decide,
@@ -24,6 +23,7 @@ from .online import (
     menu_labels,
     question,
     read,
+    requests,
     save,
     source_bank,
 )
@@ -61,28 +61,6 @@ def inputs(folders, bank):
                     raise ValueError("duplicate decision")
                 queries[key] = query
     return queries
-
-
-def requests(profiles):
-    settings = {(m.protocol, m.endpoint_sha256, m.reasoning_effort) for m in profiles.values()}
-    if (
-        len(settings) != 1
-        or any(m.protocol != "chat_completions" for m in profiles.values())
-        or len({m.model for m in profiles.values()}) != len(profiles)
-    ):
-        raise ValueError("use distinct models on a common protocol (Chat Completions), endpoint and effort")
-    return {
-        name: {
-            "protocol": m.protocol,
-            "endpoint": m.endpoint_sha256,
-            "expected_model": m.model,
-            "effort": m.reasoning_effort,
-            "instructions": INSTRUCTIONS,
-            "stream": True,
-            "timeout": 90,
-        }
-        for name, m in profiles.items()
-    }
 
 
 def run(output, queries, clients=None, workers=1):

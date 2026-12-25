@@ -97,6 +97,18 @@ class SelectionTests(TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 restrict_candidates(source, invalid, rank=itemgetter("loss"))
 
+    def test_one_row_after_filtering_already_observed_configurations(self):
+        source = table({1: 1, 2: 9, 3: 4, 4: 2})
+
+        def select_row(keys):
+            return restrict_candidates(source, keys, rank=itemgetter("loss"), limit=1)
+
+        self.assertEqual(select_row(source.keys() - {1}).rows, {4: source[4]})
+        self.assertEqual(select_row(source.keys() - {1, 4}).rows, {3: source[3]})
+        self.assertEqual(list(source), [1, 2, 3, 4])
+        with self.assertRaises(ValueError):
+            restrict_candidates(source, source, rank=itemgetter("loss"), limit=0)
+
     def test_invalid_sources_or_budget(self):
         tables = {"A": table({1: 3})}
         for sources in ([], ["A", "A"], ["A", "T"]):

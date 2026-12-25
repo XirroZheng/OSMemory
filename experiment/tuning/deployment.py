@@ -82,13 +82,17 @@ def check_requests(case, windows):
         earliest = windows[i][1]
         latest = windows[i + 1][0]
         for name in names:
-            data = json.loads((case / f"{name}.json").read_text())
-            for attempt in data["attempts"]:
-                reply = attempt["reply"]
-                started = datetime.fromisoformat(reply["started"]).timestamp()
-                # Durations are rounded to milliseconds in the transport log.
-                if started < earliest or not 0 <= reply["seconds"] <= latest - started + 0.001:
-                    raise ValueError("decision overlaps measurement")
+            check_decision(case / f"{name}.json", earliest, latest)
+
+
+def check_decision(path, earliest, latest):
+    data = json.loads(path.read_text())
+    for attempt in data["attempts"]:
+        reply = attempt["reply"]
+        started = datetime.fromisoformat(reply["started"]).timestamp()
+        # Durations are rounded to milliseconds in the transport log.
+        if started < earliest or not 0 <= reply["seconds"] <= latest - started + 0.001:
+            raise ValueError("decision overlaps measurement")
 
 
 def audit(folder, source_dir):
@@ -117,8 +121,25 @@ def audit(folder, source_dir):
         or plan["request"]["instructions"] != INSTRUCTIONS
     ):
         raise ValueError("unexpected study plan")
+
+    def replay(task, check):
+        return episode(folder, task, plan, sources, check, None)
+
+    results = []
+    for task, lock, groups, windows in reconstruct(folder, env, tasks, replay):
+        check_requests(folder / task, windows)
+        for result in outcomes(task, lock, groups[folder / task / "blind"]):
+            search = groups[folder / task / "search"]
+            result["violations"] = sum(bool(rank(s.trial.metrics)[0]) for s in search[1:])
+            results.append(result)
+    return service, results
+
+
+def reconstruct(folder, env, tasks, replay):
+    """Check the replayed physical schedule against rows, counters and independent L3 stores."""
+    service = env["service"]
     rows = iter((folder / "rows.jsonl").read_text().splitlines())
-    seen, results = set(), []
+    seen = set()
     previous_end = 0
     for task in tasks:
         groups, windows = {}, []
@@ -153,20 +174,15 @@ def audit(folder, source_dir):
             seen.update(ids)
             groups.setdefault(root, []).append(sample)
 
-        lock = episode(folder, task, plan, sources, check, None)
-        check_requests(folder / task, windows)
+        lock = replay(task, check)
         for root, group in groups.items():
             if trial_digest(group) != trial_digest(read(root, service, task)):
                 raise ValueError("window and L3 disagree")
         if trial_digest(s for group in groups.values() for s in group) != env["trials"][task]:
             raise ValueError("trial digest changed")
-        for result in outcomes(task, lock, groups[folder / task / "blind"]):
-            search = groups[folder / task / "search"]
-            result["violations"] = sum(bool(rank(s.trial.metrics)[0]) for s in search[1:])
-            results.append(result)
+        yield task, lock, groups, windows
     if next(rows, None) is not None:
         raise ValueError("surplus windows")
-    return service, results
 
 
 if __name__ == "__main__":
