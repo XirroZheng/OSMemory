@@ -1,34 +1,32 @@
-# 模型接口和 Responses 客户端
+# 模型接口与 Chat Completions
 
-[模型接口](model.py)只约定单轮输入、正文、工具调用和用量。L5 提供[只读工具](../interface/README.md)，不依赖模型名、HTTP 或服务商。根据绑定端点选择 [Responses](responses.py) 或 [Chat Completions](chat.py)。两者均支持独立的流式和非流式文本决策。多轮工具调用使用 Responses。纯文本决策要求模型能返回文本，多轮查询还需要模型支持函数调用。
+[模型接口](model.py)只约定单轮输入、正文、工具调用和用量。L5 提供[只读工具](../interface/README.md)，不依赖模型名、HTTP 或服务商。根据绑定端点选择 [Responses](responses.py) 或 [Chat Completions](chat.py)。两者均支持独立文本决策和多轮只读工具调用，可选择流式或非流式。当前三个调优模型统一使用 Chat Completions。纯文本决策要求模型能返回文本，多轮查询还需要模型支持函数调用。
 
 ## 配置
 
-在 ECS 的仓库根目录运行。下面的配置示例使用 [DeepSeek 官方 Responses API](https://api-docs.deepseek.com/zh-cn/api/create-response/)，推理强度为 `low`。密钥只在隐藏输入提示中填写。WSL 的单元测试无需真实密钥。
+在 ECS 的仓库根目录运行。为每个模型使用独立配置名，三模型对照统一填入同一个完整的 Chat Completions 地址。下例中的地址和模型名需替换，密钥只在隐藏输入提示中填写。WSL 的单元测试无需真实密钥。
 
 ~~~bash
-.venv/bin/python -B -m client.configure main --url https://api.deepseek.com/responses \
-    --model deepseek-flash --reasoning-effort low
+.venv/bin/python -B -m client.configure main --url https://example.org/v1/chat/completions \
+    --model MODEL_ID --reasoning-effort default
 ~~~
-
-[2026 年 12 月 14 日的官方更新](https://api-docs.deepseek.com/zh-cn/updates/)将 `deepseek-flash` 指向 DeepSeek-V4.1-Flash-1214。该名称会随服务升级。复核实验时应同时记录调用日期、请求名、响应名和当日官方版本说明。
 
 - 配置存于 `~/.config/osmemory/`，目录权限 700，文件权限 600。每个配置由同名的 `.json` 和 `.key` 组成。前者保存地址、模型和可选推理强度，后者明文保存绑定该地址的密钥。换端点需要重新输入密钥。配置命令不访问网络。
 - `load_model()`、配置命令和调优命令在省略配置名时读取该目录下的 `default` 文件。例如 `{"profile": "deepseek"}` 选用已有的 `deepseek` 配置。文件不存在时使用 `main`。显式指定的名称优先。指定的配置缺失时会报错。
-- 在同一 Responses 端点切换模型可用 `.venv/bin/python -B -m client.configure main --model MODEL_ID --reasoning-effort default`。`default` 清除显式推理强度。临时覆盖可用 `load_model("main", model="MODEL_ID")`。
+- 在同一模型端点切换模型可用 `.venv/bin/python -B -m client.configure main --model MODEL_ID --reasoning-effort default`。`default` 清除显式推理强度。临时覆盖可用 `load_model("main", model="MODEL_ID")`。
 - `Responses.from_env()` 只读 `OSMEMORY_API_URL`、`OSMEMORY_MODEL`、`OSMEMORY_API_KEY` 和可选的 `OSMEMORY_REASONING_EFFORT`。不会从其他来源寻找凭据。密钥不要写进命令行、仓库或实验日志。
 
 ## 会话边界
 
 - 在线调优使用 `--profile` 指定本机配置，并以 `--expected-model` 检查模型返回名。不同端点单独保存配置。切换渠道时重新建立实验目录，不合并轨迹。
 - 单步调优调用 `model.complete_text(prompt, instructions=instructions, timeout=90, stream=True)`。每次发送[实验计划](../experiment/tuning/README.md)冻结的公共指令和一个用户输入，不发工具。不同轨迹可并发使用同一无状态客户端。调用方决定本轮附带哪些历史。
-- 每次 `ask` 独立管理工具调用 ID、启动标识别名和历史。只为同一问题保留上轮有序输出项，包含不透明推理项、消息、函数调用及对应结果。每次发送 `store=false`，不依赖 `previous_response_id` 或持久会话。服务端实际留存规则由服务商决定。
+- 每次 `ask` 独立管理工具调用 ID、启动标识别名和历史。在同一问题内，Chat Completions 回传工具调用消息和按调用 ID 配对的结果，Responses 回传有序输出项及对应结果。每次发送 `store=false`，不依赖 `previous_response_id` 或持久会话。服务端实际留存规则由服务商决定。
 - 传 `stream=True, on_text=回调` 可预览正文增量。完整终态才用于决策与工具执行。流中断、模型标识中途改变、重复调用 ID 或未授权工具不会产生有效答案。可用 `expected_model` 校验每轮返回的模型名。第三方网关返回的标识无法独立证明后端身份。
 - 新适配器实现 `Model.turn` 并返回 `Turn`。工具为 `ToolCall(id, name, arguments)`，参数是 JSON 字符串。`history` 仅包含该问题内的 `(Turn, 有序工具结果)`，适配器可在 `Turn.continuation` 保留续接所需的信息。不要在模型对象上保存会话状态。见[替代模型与隔离测试](test_model.py)。
 
 ## 发起一次只读问答
 
-下面的示例读取本机默认配置。使用临时环境变量时，将代码中的 `load_model()` 改为 `Responses.from_env()`，另导入 `from client import Responses`。示例只授权当前 cgroup 的 `cpu.max`。运行到 `ask` 时会调用配置的模型服务，可能计费。问题、工具描述、调用参数以及获准的观测结果可能发给服务商。工具隐藏目标元数据中的主机和实例 ID，原始值仍需由宿主筛选。不要直接授权整个参数目录用于外部调用。
+下面的示例读取本机默认配置。示例只授权当前 cgroup 的 `cpu.max`。运行到 `ask` 时会调用配置的模型服务，可能计费。问题、工具描述、调用参数以及获准的观测结果可能发给服务商。工具隐藏目标元数据中的主机和实例 ID，原始值仍需由宿主筛选。不要直接授权整个参数目录用于外部调用。
 
 ```bash
 .venv/bin/python -B - <<'PY'

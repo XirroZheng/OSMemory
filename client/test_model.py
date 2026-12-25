@@ -254,8 +254,21 @@ class ChatTests(TestCase):
             choice["finish_reason"] = "length"
             with self.assertRaises(ModelError):
                 self.client.complete_text("q", timeout=1)
-            with self.assertRaises(ValueError):
-                self.client.turn("q", tools=[{}], timeout=1)
+
+    def test_chat_nonstream_tool_continuation_is_question_local(self):
+        tool = {"id": "abc", "type": "function", "function": {"name": "list_snapshots", "arguments": "{}"}}
+        first = {"role": "assistant", "content": None, "tool_calls": [tool]}
+        last = {"role": "assistant", "content": "ok"}
+        replies = [
+            {"model": "m", "choices": [{"message": msg, "finish_reason": reason}]}
+            for msg, reason in ((first, "tool_calls"), (last, "stop"))
+        ]
+        with patch("client.transport.Transport.post", side_effect=replies) as post:
+            result = ask(self.client, "question", tools=Tools(session()))
+            self.assertEqual(result["answer"], "ok")
+            messages = post.call_args.args[0]["messages"]
+            self.assertEqual(messages[-2], first)
+            self.assertEqual(messages[-1]["tool_call_id"], "abc")
 
     def test_chat_stream_needs_explicit_end_and_stable_model(self):
         from io import BytesIO
@@ -283,3 +296,38 @@ class ChatTests(TestCase):
             for invalid in (a + end, a + b, a + chunk("other", []) + b + end):
                 with self.assertRaises(ModelError):
                     send(invalid)
+
+    def test_chat_tools_reassemble_fragments_and_isolate_next_question(self):
+        from io import BytesIO
+
+        def response(*parts):
+            data = b""
+            for delta, finish in parts:
+                event = {"model": "m", "choices": [{"delta": delta, "finish_reason": finish}]}
+                data += b"data: " + json.dumps(event).encode() + b"\n\n"
+            wire = BytesIO(data + b"data: [DONE]\n\n")
+            wire.status = 200
+            return wire
+
+        start = [
+            {"id": f"id{i}", "index": i, "function": {"name": "list_snapshots", "arguments": "{"}}
+            for i in (0, 1)
+        ]
+        end = [{"index": i, "function": {"arguments": "}"}} for i in (1, 0)]
+        tool_turn = response(({"tool_calls": start}, None), ({"tool_calls": end}, "tool_calls"))
+        api = session()
+        with patch("client.transport.HTTPSConnection") as http:
+            conn = http.return_value
+            conn.getresponse.side_effect = [
+                tool_turn,
+                response(({"content": "done"}, "stop")),
+                response(({"content": "fresh"}, "stop")),
+            ]
+            result = ask(self.client, "query", tools=Tools(api), stream=True)
+            self.assertEqual((result["answer"], api.call.call_count), ("done", 2))
+            self.client.complete_text("independent", stream=True, timeout=1)
+            first, second, third = [json.loads(c.kwargs["body"]) for c in conn.request.call_args_list]
+            self.assertEqual(first["tools"][0]["function"]["name"], "list_snapshots")
+            self.assertEqual([m["tool_call_id"] for m in second["messages"][-2:]], ["id0", "id1"])
+            self.assertEqual(third["messages"], [{"role": "user", "content": "independent"}])
+            self.assertNotIn("tools", third)
