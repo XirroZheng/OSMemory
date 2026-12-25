@@ -5,6 +5,7 @@ import json
 import random
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from itertools import combinations, product
 from pathlib import Path
 from statistics import mean
@@ -143,33 +144,43 @@ def effect(changes):
         [sum(x for (s, t, _), x in changes.items() if s == service and t == task) for task in TEST]
         for service in SERVICES
     ]
-    scale = 100 / (len(changes) * len(PASSES))
+    scale = 100 / len(changes)
     return [round(n * scale, 2) for n in (sum(changes.values()), *interval(groups))]
 
 
 def summary(rows):
     """Estimate the value of history separately from repeated-decision variation."""
-    if any(r["choice"] is None for r in rows):
-        return {"failed": sum(r["choice"] is None for r in rows)}
+    failed = sum(r["choice"] is None for r in rows)
     cases = defaultdict(lambda: defaultdict(list))
     for r in rows:
         cases[r["profile"], r["arm"]][r["service"], r["task"], r["seed"]].append(r)
     models = sorted({p for p, _ in cases})
     gains = {}
-    results = {}
+    results = {"failed": failed}
     for name in models:
         baseline = cases[name, "current"]
         for arm in ARMS:
             group = cases[name, arm]
             corrections, regressions, switched, within, excess = [], [], [], [], []
             changes = {}
-            following = conflicts = errors_in_conflict = 0
+            following = conflicts = errors_in_conflict = missing_a = missing_b = errors_a = errors_b = 0
+            rates = []
             for key, trials in group.items():
                 a, b = baseline[key], trials
                 if any(sorted(r["pass"] for r in rs) != list(PASSES) for rs in (a, b)):
                     raise ValueError("incomplete repeat group")
+                a, b = ([r for r in rs if r["choice"] is not None] for rs in (a, b))
+                if min(len(a), len(b)) < 2:
+                    return {"failed": failed, "insufficient_repeats": True}
                 x, y = ([r["choice"] for r in rs] for rs in (a, b))
-                changes[key] = sum(r["error"] for r in a) - sum(r["error"] for r in b)
+                ea, eb = (sum(r["error"] for r in rs) for rs in (a, b))
+                errors_a += ea
+                errors_b += eb
+                missing_a += len(PASSES) - len(a)
+                missing_b += len(PASSES) - len(b)
+                # Integer counts over unequal repeat counts must not change a trajectory's weight.
+                rates.append(Fraction(eb, len(b)))
+                changes[key] = Fraction(ea, len(a)) - rates[-1]
                 if b[0]["current"] != b[0]["history"]:
                     conflicts += len(b)
                     errors_in_conflict += sum(r["error"] for r in b)
@@ -182,7 +193,9 @@ def summary(rows):
                     corrections.append(mean(i["error"] > j["error"] for i, j in product(a, b)))
                     regressions.append(mean(i["error"] < j["error"] for i, j in product(a, b)))
             item = results[f"{name}/{arm}"] = {
-                "errors": sum(r["error"] for rs in group.values() for r in rs),
+                "errors": errors_b,
+                "missing": missing_b,
+                "error_pct": round(float(mean(rates)) * 100, 2),
                 "unstable": sum(u > 0 for u in within),
                 "within": mean(within),
                 "follow_history": following,
@@ -192,6 +205,10 @@ def summary(rows):
             if arm != "current":
                 item.update(
                     gain_pp=effect(changes),
+                    missing_bounds_pp=[
+                        round(100 * d / (len(group) * len(PASSES)), 2)
+                        for d in (errors_a - errors_b - missing_b, errors_a - errors_b + missing_a)
+                    ],
                     switch=mean(switched),
                     excess=mean(excess),
                     corrected=mean(corrections),

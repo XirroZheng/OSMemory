@@ -81,4 +81,12 @@ class ReplayTests(TestCase):
         self.assertEqual(result["b/repeat"]["gain_pp"], [0, 0, 0])
         self.assertEqual(result["a/repeat"]["follow_history"], 108)
         rows[0]["choice"] = None
-        self.assertEqual(summary(rows), {"failed": 1})
+        rows[0]["error"] = None
+        result = summary(rows)
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["a/current"]["errors"], 107)
+        self.assertEqual(result["a/current"]["error_pct"], 100)
+        self.assertEqual(result["a/repeat"]["gain_pp"], [100, 100, 100])
+        self.assertEqual(result["a/repeat"]["missing_bounds_pp"], [99.07, 100])
+        rows[len(ARMS)]["choice"] = None
+        self.assertTrue(summary(rows)["insufficient_repeats"])
