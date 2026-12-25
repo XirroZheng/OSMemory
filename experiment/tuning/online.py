@@ -3,6 +3,7 @@
 import argparse
 import json
 import random
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -145,16 +146,32 @@ def decide(path, query, request, client):
     prompt, allowed, evidence = query
     record = {"prompt": prompt, "evidence": evidence, "attempts": []}
     saved = json.loads(path.read_text()) if client is None else None
-    for n in range(2):
-        reply = ask(client, prompt, request) if client is not None else saved["attempts"][n]["reply"]
+    waits = iter(request.get("transport_waits", [0]))
+    invalid = 0
+    while True:
+        if client is not None:
+            reply = ask(client, prompt, request)
+        else:
+            reply = saved["attempts"][len(record["attempts"])]["reply"]
         label, error = decode({"menu": allowed, "start": None}, {}, reply, request["expected_model"])
         record["attempts"].append({"reply": reply, "error": error})
         if error == "http_error" and reply.get("status") in {401, 402, 403, 404}:
             if client is not None:
                 save(path, record)
             raise RuntimeError(f"model service unavailable (HTTP {reply['status']})")
-        if not error:
+        if not error or ("transport_waits" not in request and len(record["attempts"]) == 2):
             break
+        # Retry outages without resampling valid choices or granting extra invalid choices.
+        if error in {"http_error", "network_error", "timeout"}:
+            wait = next(waits, None)
+            if wait is None:
+                break
+            if client is not None and wait:
+                time.sleep(wait)
+        else:
+            invalid += 1
+            if invalid == 2:
+                break
     if client is not None:
         save(path, record)
     elif record != saved:

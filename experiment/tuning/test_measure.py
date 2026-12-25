@@ -355,6 +355,37 @@ class LiveTests(TestCase):
         self.assertEqual(model.complete_text.call_count, 1)
         self.assertEqual(json.loads(path.read_text())["attempts"][0]["reply"]["status"], 402)
 
+    def test_gateway_backoff_keeps_the_prompt_and_first_valid_choice(self):
+        model = Mock()
+        query = ("frozen", {"A01": 0}, {})
+        request = {
+            "expected_model": "mock",
+            "instructions": "test",
+            "stream": True,
+            "timeout": 1,
+            "transport_waits": [30, 120, 300],
+        }
+        path = self.args.output.parent / "outage.json"
+        model.complete_text.side_effect = [
+            ModelError("http_error", 400),
+            ModelError("http_error", 502),
+            {"model": "mock", "raw": "A01", "finish": "stop"},
+        ]
+        with patch.object(online.time, "sleep") as wait:
+            self.assertEqual(online.decide(path, query, request, model), 0)
+            self.assertEqual(online.decide(path, query, request, None), 0)
+            self.assertEqual([c.args[0] for c in wait.call_args_list], [30, 120])
+        self.assertEqual([c.args[0] for c in model.complete_text.call_args_list], ["frozen"] * 3)
+        path = path.with_name("invalid.json")
+        model.complete_text.side_effect = [
+            {"model": "mock", "raw": "A02", "finish": "stop"},
+            ModelError("timeout"),
+            {"model": "mock", "raw": "A02", "finish": "stop"},
+        ]
+        with patch.object(online.time, "sleep"):
+            self.assertIsNone(online.decide(path, query, request, model))
+        self.assertIsNone(online.decide(path, query, request, None))
+
     def test_unmeasured_deployment_is_refused_even_on_retry(self):
         model = Mock()
         model.complete_text.return_value = {"model": "mock", "raw": "FINAL=A11", "finish": "stop"}

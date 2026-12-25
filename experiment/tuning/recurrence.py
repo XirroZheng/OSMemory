@@ -38,6 +38,7 @@ from .search import describe, values
 from .services import SERVICES
 
 ARMS = ("current", "fixed", "untried")
+TRANSPORT_WAITS = [30, 120, 300]
 
 
 def history(arm, task, table, labels, seen):
@@ -53,6 +54,7 @@ def history(arm, task, table, labels, seen):
 
 
 def study(bank, service, seed, models):
+    models = {p: spec | {"transport_waits": TRANSPORT_WAITS} for p, spec in models.items()}
     sources, env = source_bank(bank / "sources", service)
     past, old = source_bank(bank / "matrix", service, stage="matrix")
     if any(env[k] != old[k] for k in ("version", "cap", "kernel", "boot", "seconds", "warm", "sha256")):
