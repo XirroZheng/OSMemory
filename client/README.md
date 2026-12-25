@@ -1,6 +1,6 @@
 # 模型接口和 Responses 客户端
 
-[模型接口](model.py)只约定单轮输入、正文、工具调用和用量。L5 提供[只读工具](../interface/README.md)，不依赖模型名、HTTP 或服务商。内置 [Responses](responses.py) 适配器对所有模型使用同一协议。仅提供其他协议的后端需要另写 `Model.turn` 适配器。纯文本决策要求模型能返回文本，多轮查询还需要模型支持函数调用。
+[模型接口](model.py)只约定单轮输入、正文、工具调用和用量。L5 提供[只读工具](../interface/README.md)，不依赖模型名、HTTP 或服务商。根据绑定端点选择 [Responses](responses.py) 或 [Chat Completions](chat.py)。两者均支持独立的流式和非流式文本决策。多轮工具调用使用 Responses。纯文本决策要求模型能返回文本，多轮查询还需要模型支持函数调用。
 
 ## 配置
 

@@ -1,9 +1,8 @@
 """Stateless Responses adapter. Only the caller of turn owns tool continuations."""
 
-import hashlib
 import os
 
-from .model import Model, ModelError, ToolCall, Turn
+from .model import EndpointModel, ModelError, ToolCall, Turn
 from .transport import Transport
 
 
@@ -58,20 +57,12 @@ def _parse(response):
     return Turn(model, "".join(text), tuple(calls), usage, tuple(items) if calls else None)
 
 
-class Responses(Model):
+class Responses(EndpointModel):
     protocol = "responses"
 
     def __init__(self, *, url, model, api_key, reasoning_effort=None):
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError("expected a model ID")
-        if reasoning_effort is not None and (
-            not isinstance(reasoning_effort, str) or not reasoning_effort.strip()
-        ):
-            raise ValueError("invalid reasoning effort")
+        super().__init__(url=url, model=model, reasoning_effort=reasoning_effort)
         self._transport = Transport(url=url, api_key=api_key)
-        self.model = model.strip()
-        self.reasoning_effort = reasoning_effort
-        self.endpoint_sha256 = hashlib.sha256(url.encode()).hexdigest()
 
     @classmethod
     def from_env(cls):
@@ -82,9 +73,7 @@ class Responses(Model):
             reasoning_effort=os.environ.get("OSMEMORY_REASONING_EFFORT"),
         )
 
-    def turn(
-        self, prompt, *, timeout, instructions=None, tools=(), history=(), stream=False, on_text=None
-    ):
+    def turn(self, prompt, *, timeout, instructions=None, tools=(), history=(), stream=False, on_text=None):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("expected a nonempty prompt")
         if on_text is not None and not stream:

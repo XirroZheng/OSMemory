@@ -133,9 +133,7 @@ class ModelTests(TestCase):
         preview = []
         result = ask(self.client, "first", tools=self.tools, stream=True, on_text=preview.append)
         self.assertEqual((result["rounds"], result["answer"], self.api.call.call_count), (3, "done", 3))
-        self.assertEqual(
-            result["usage"], {"prompt_tokens": 30, "completion_tokens": 6, "total_tokens": 36}
-        )
+        self.assertEqual(result["usage"], {"prompt_tokens": 30, "completion_tokens": 6, "total_tokens": 36})
         self.assertNotIn("opaque", str(result))
         self.assertNotIn("private", str(result))
         self.assertEqual(self.client.complete_text("other", timeout=1)["raw"], "independent")
@@ -224,11 +222,64 @@ class ModelTests(TestCase):
             (Budget(max_calls=1), "call_limit"),
             (Budget(max_tool_bytes=1), "byte_limit"),
         ):
-            self.assertEqual(
-                ask(self.client, "q", tools=self.tools, budget=budget)["stop_reason"], reason
-            )
+            self.assertEqual(ask(self.client, "q", tools=self.tools, budget=budget)["stop_reason"], reason)
         self.api.call.assert_called_once()
         self.post.side_effect = ModelError("http_error", 503)
         out = ask(self.client, "q")
         self.assertEqual((out["stop_reason"], out["http_status"]), ("http_error", 503))
         self.assertIsNone(out["usage"]["total_tokens"])
+
+
+class ChatTests(TestCase):
+    def setUp(self):
+        endpoint = "https://fixture.invalid/v1/chat/completions"
+        with patch("client.configure.credentials", return_value=(endpoint, "m", "test", None)):
+            self.client = load_model("any")
+        self.assertEqual(self.client.protocol, "chat_completions")
+
+    def test_chat_decisions_share_no_history_or_internal_reasoning(self):
+        message = {"role": "assistant", "content": "A01", "reasoning_content": "private"}
+        choice = {"message": message, "finish_reason": "stop"}
+        result = {"model": "m", "choices": [choice], "usage": {"total_tokens": 5}}
+        with patch("client.transport.Transport.post", return_value=result) as post:
+            for prompt in ("first", "second"):
+                reply = self.client.complete_text(prompt, timeout=10, instructions="choose")
+                self.assertEqual(
+                    reply, {"raw": "A01", "model": "m", "finish": "stop", "usage": {"total_tokens": 5}}
+                )
+                request = post.call_args.args[0]
+                self.assertFalse(request["store"])
+                self.assertEqual([x["content"] for x in request["messages"]], ["choose", prompt])
+                self.assertNotIn("tools", request)
+            choice["finish_reason"] = "length"
+            with self.assertRaises(ModelError):
+                self.client.complete_text("q", timeout=1)
+            with self.assertRaises(ValueError):
+                self.client.turn("q", tools=[{}], timeout=1)
+
+    def test_chat_stream_needs_explicit_end_and_stable_model(self):
+        from io import BytesIO
+
+        def chunk(model, choices, usage=None):
+            return (
+                b"data: "
+                + json.dumps({"model": model, "choices": choices, "usage": usage}).encode()
+                + b"\n\n"
+            )
+
+        a = chunk("m", [{"delta": {"content": "A01"}}])
+        b = chunk("m", [{"delta": {}, "finish_reason": "stop"}])
+        end = chunk("m", [], {"total_tokens": 7}) + b"data: [DONE]\n\n"
+        with patch("client.transport.HTTPSConnection") as http:
+
+            def send(data):
+                response = BytesIO(data)
+                response.status = 200
+                http.return_value.getresponse.return_value = response
+                return self.client.complete_text("q", timeout=3, stream=True)
+
+            reply = send(a + b + end)
+            self.assertEqual((reply["raw"], reply["usage"]), ("A01", {"total_tokens": 7}))
+            for invalid in (a + end, a + b, a + chunk("other", []) + b + end):
+                with self.assertRaises(ModelError):
+                    send(invalid)

@@ -1,4 +1,4 @@
-"""One stateless Responses POST. Never follow redirects or log provider payloads."""
+"""One stateless JSON or server-sent event POST. Never follow redirects or log provider payloads."""
 
 import json
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -22,11 +22,9 @@ def _document(data):
     return doc
 
 
-def _stream(response, on_text):
-    """Deltas are previews only. Return the complete terminal payload, including all tool items."""
+def _events(response):
     remaining = _MAX_STREAM
     data = bytearray()
-    identity = {}
     while True:
         line = response.readline(min(remaining, _MAX_DOCUMENT) + 1)
         if not line:
@@ -43,9 +41,15 @@ def _stream(response, on_text):
         if line or not data:
             continue
         if data.strip() == b"[DONE]":
-            raise ModelError("incomplete_stream")
-        event = _document(data)
+            return
+        yield _document(data)
         data.clear()
+
+
+def _stream(response, on_text):
+    """Deltas are previews only. Return the complete terminal payload, including all tool items."""
+    identity = {}
+    for event in _events(response):
         kind = event.get("type")
         if (
             not isinstance(kind, str)
@@ -58,7 +62,12 @@ def _stream(response, on_text):
                 raise ModelError("invalid_response")
             if on_text is not None:
                 on_text(event["delta"])
-        if kind in ("response.created", "response.in_progress", "response.completed", "response.incomplete"):
+        if kind in (
+            "response.created",
+            "response.in_progress",
+            "response.completed",
+            "response.incomplete",
+        ):
             item = event.get("response")
             if not isinstance(item, dict):
                 raise ModelError("invalid_response")
@@ -69,10 +78,11 @@ def _stream(response, on_text):
                 if item.get("status") != kind.removeprefix("response."):
                     raise ModelError("invalid_response")
                 return item
+    raise ModelError("incomplete_stream")
 
 
 class Transport:
-    def __init__(self, *, url, api_key):
+    def __init__(self, *, url, api_key, path="/responses", stream_reader=_stream):
         if not isinstance(url, str) or not url.isprintable() or " " in url:
             raise ValueError("invalid endpoint")
         endpoint = urlsplit(url)
@@ -84,10 +94,10 @@ class Transport:
             or endpoint.port == 0
             or "?" in url
             or "#" in url
-            or not endpoint.path.rstrip("/").endswith("/responses")
+            or not endpoint.path.rstrip("/").endswith(path)
             or not (endpoint.scheme == "https" or (local and endpoint.scheme == "http"))
         ):
-            raise ValueError("expected a full HTTPS Responses endpoint or a local loopback URL")
+            raise ValueError("expected a full HTTPS model endpoint or a local loopback URL")
         if (
             not isinstance(api_key, str)
             or not api_key.strip()
@@ -95,6 +105,7 @@ class Transport:
             or not api_key.isprintable()
         ):
             raise ValueError("invalid credentials")
+        self._stream = stream_reader
         self._endpoint = endpoint
         self._key = api_key.strip()
 
@@ -112,7 +123,7 @@ class Transport:
             if response.status != 200:
                 raise ModelError("http_error", response.status)
             if request["stream"]:
-                return _stream(response, on_text)
+                return self._stream(response, on_text)
             return _document(response.read(_MAX_DOCUMENT + 1))
         except TimeoutError:
             raise ModelError("timeout") from None

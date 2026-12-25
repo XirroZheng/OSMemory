@@ -1,5 +1,6 @@
 """Provider-independent model turns. History belongs to one caller, never to the model."""
 
+import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -40,3 +41,16 @@ class Model(ABC):
         if turn.calls or not turn.text.strip():
             raise ModelError("invalid_response")
         return {"model": turn.model, "raw": turn.text, "finish": "stop", "usage": turn.usage}
+
+
+class EndpointModel(Model):
+    def __init__(self, *, url, model, reasoning_effort):
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("expected a model ID")
+        if reasoning_effort is not None and (
+            not isinstance(reasoning_effort, str) or not reasoning_effort.strip()
+        ):
+            raise ValueError("invalid reasoning effort")
+        self.model = model.strip()
+        self.reasoning_effort = reasoning_effort
+        self.endpoint_sha256 = hashlib.sha256(url.encode()).hexdigest()
