@@ -127,7 +127,7 @@ def main():
     parser.add_argument("--tasks", nargs="+")
     parser.add_argument("--modes", choices=MODES, nargs="+", default=list(DEFAULT_MODES))
     parser.add_argument("--budget", type=int, default=4)
-    parser.add_argument("--profile", default="main")
+    parser.add_argument("--profile", help="Model profile (default: local selection)")
     parser.add_argument("--expected-model")
     parser.add_argument("--effort")
     parser.add_argument("--stream", action="store_true")

@@ -12,7 +12,7 @@ def adapter(url):
     return ChatCompletions if url.rstrip("/").endswith(ChatCompletions.suffix) else Responses
 
 
-def load_model(name="main", *, model=None, reasoning_effort=None) -> Model:
+def load_model(name=None, *, model=None, reasoning_effort=None) -> Model:
     """Keep endpoint selection and credentials outside L5 and the experiment."""
     from .configure import credentials
 

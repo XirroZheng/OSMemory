@@ -83,6 +83,29 @@ class ModelTests(TestCase):
         self.assertEqual(credentials("main"), (URL, "b", "fixture", "low"))
         self.post.assert_not_called()
 
+    def test_local_default_and_explicit_profile(self):
+        home = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(Path, "home", return_value=Path(home)))
+        for name in ("main", "second"):
+            profile, secret = _paths(name, create=True)
+            _write(profile, {"url": URL, "model": name})
+            _write(secret, {"url": URL, "api_key": "fixture"})
+        default = profile.parent / "default"
+        _write(default, {"profile": "second"})
+        self.assertEqual(load_model().model, "second")
+        with patch("sys.argv", ["configure", "--model", "updated"]), patch("builtins.print"):
+            main()
+        self.assertEqual(load_model("second").model, "updated")
+        self.assertEqual(load_model("main").model, "main")
+        _write(default, {"profile": "missing"})
+        with self.assertRaises(FileNotFoundError):
+            load_model()
+        _write(default, {"profile": "../main"})
+        with self.assertRaises(ValueError):
+            load_model()
+        self.assertEqual(load_model("main").model, "main")
+        self.post.assert_not_called()
+
     def test_profile_and_bound_endpoint(self):
         home = self.enterContext(TemporaryDirectory())
         with patch.object(Path, "home", return_value=Path(home)):
