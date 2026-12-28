@@ -64,7 +64,7 @@ def inputs(folders, bank):
     return queries
 
 
-def run(output, queries, clients=None, workers=1):
+def run(output, queries, clients=None, workers=1, *, passes=PASSES):
     """Seal the prompt digests up front. Replay saved calls without reading model credentials."""
     plan = output / "plan.json"
     if clients:
@@ -72,7 +72,7 @@ def run(output, queries, clients=None, workers=1):
     saved = json.loads(plan.read_text()) if plan.exists() else None
     specs = requests(clients) if clients else saved["models"]
     inputs_id = digest([(key, queries[key]) for key in sorted(queries)])
-    manifest = {"inputs": inputs_id, "models": specs, "passes": list(PASSES)}
+    manifest = {"inputs": inputs_id, "models": specs, "passes": list(passes)}
     if saved is None:
         save(plan, manifest)
     elif manifest != saved:
@@ -86,7 +86,7 @@ def run(output, queries, clients=None, workers=1):
 
     choices = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for repeat in PASSES:
+        for repeat in passes:
             jobs = list(product(sorted(specs), sorted(queries), [repeat]))
             random.Random(83000 + repeat).shuffle(jobs)
             for i in range(0, len(jobs), 12):
