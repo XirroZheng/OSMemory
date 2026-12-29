@@ -104,3 +104,29 @@ def matched_sources(sources, *, service, rate, burst, rank):
         mode: {w: _top(sources[w], rank, 1)}
         for mode, w in (("near", ordered[0]), ("far", ordered[-1]))
     }
+
+
+def probe_distances(sources, probe, *, config_key, groups):
+    """Compare one observation to source medians at the same setting. Scale on sources only."""
+    if not sources or not groups or any(not keys for keys in groups.values()):
+        raise ValueError("expected sources and nonempty metric groups")
+    rows = {}
+    for name, table in sources.items():
+        row = table[config_key(probe.settings)]
+        old = row.samples[0].trial
+        if (old.settings != probe.settings or old.objective != probe.objective
+                or old.features["service"] != probe.features["service"]):
+            raise ValueError("incomparable probe")
+        rows[name] = row.metrics
+
+    def span(key):
+        values = [r[key] for r in rows.values()]
+        return max(values) - min(values)
+
+    scales = {k: span(k) for keys in groups.values() for k in keys}
+    result = {}
+    for name, row in rows.items():
+        gaps = {k: min(1, abs(probe.metrics[k] - row[k]) / s) if s else 0
+                for k, s in scales.items()}
+        result[name] = {g: sum(gaps[k] for k in keys) / len(keys) for g, keys in groups.items()}
+    return result
