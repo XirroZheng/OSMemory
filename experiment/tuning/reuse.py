@@ -86,41 +86,49 @@ def question(arm, sources, a, candidate, probe, reverse):
     return "\n".join(lines), choices, evidence
 
 
-def load_cases(root):
-    cases, manifests, origins, seen = {}, {}, {}, set()
+def load_grids(root):
+    """Load only the historical and feedback grids, without selecting a starting point."""
+    cases, inputs, seen = {}, {}, set()
     for service in SERVICES:
-        (bank, se), (past, ae), (feedback, be) = [
+        (past, ae), (feedback, be) = [
             source_bank(root / service / name, service, stage=name)
-            for name in ("sources", "matrix", "validation")
+            for name in ("matrix", "validation")
         ]
-        for table, env in ((bank, se), (past, ae), (feedback, be)):
+        for table, env in ((past, ae), (feedback, be)):
             check_records(table, service, env["stage"], None, seen)
-        manifests[service] = [digest(e) for e in (se, ae, be)]
-        if len({se["seed"], ae["seed"], be["seed"]}) != 3:
+        if ae["seed"] == be["seed"]:
             raise ValueError("reused seed")
+        inputs[service] = ae, be
         for task in TEST:
             a, b = past[task], feedback[task]
             if features(a) != features(b):
                 raise ValueError("different traffic")
-            matched = matched_sources(bank, rank=rank, **features(a))
-            (near, info), = matched["near"].items()
-            far = next(iter(matched["far"].values())).winner
-            origins[service, task] = bank[near]
             for block in BLOCK_IDS:
-                cases[service, task, block] = a, b, info.winner, far
-    return cases, manifests, origins, seen
+                cases[service, task, block] = a, b
+    return cases, inputs, seen
 
 
 def prepare(root):
-    cases, manifests, origins, _ = load_cases(root)
-    queries = {}
-    for (service, task, block), (a, b, i, _) in cases.items():
-        probe = sample(b[i], block)
-        reverse = (list(origins).index((service, task)) + block) % 2 == 0
-        for arm in ARMS:
-            queries[service, task, block, arm] = question(
-                arm, origins[service, task], a, i, probe, reverse
-            )
+    grids, inputs, seen = load_grids(root)
+    cases, queries, manifests = {}, {}, {}
+    for service in SERVICES:
+        bank, se = source_bank(root / service / "sources", service)
+        check_records(bank, service, "sources", None, seen)
+        if se["seed"] in {env["seed"] for env in inputs[service]}:
+            raise ValueError("reused seed")
+        manifests[service] = [digest(e) for e in (se, *inputs[service])]
+        for task in TEST:
+            a, b = grids[service, task, BLOCK_IDS[0]]
+            matched = matched_sources(bank, rank=rank, **features(a))
+            (near, info), = matched["near"].items()
+            far = next(iter(matched["far"].values())).winner
+            for block in BLOCK_IDS:
+                key = service, task, block
+                cases[key] = a, b, info.winner, far
+                probe = sample(b[info.winner], block)
+                reverse = (SERVICES.index(service) * len(TEST) + TEST.index(task) + block) % 2 == 0
+                for arm in ARMS:
+                    queries[(*key, arm)] = question(arm, bank[near], a, info.winner, probe, reverse)
     return queries, cases, manifests
 
 

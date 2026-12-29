@@ -12,14 +12,14 @@ from client import load_model
 
 from . import bayes, reuse
 from .dataset import check_records, features
-from .online import decide, menu_labels, model_request, save, source_bank
-from .protocol import GRID, METRICS, PATTERNS, digest, rank
+from .online import decide, menu_labels, model_request, save, single_choice, source_bank
+from .protocol import GRID, METRICS, PATTERNS, REF, digest, rank
 from .scoring import threshold
 
-MODELS = ("current", "self", "pair", "full")
-RULES = ("reuse", "prior_gap", "top4", "bo", "bo_warm")
+MODELS = ("current", "self", "pair", "full", "direct")
+RULES = ("reuse", "prior_gap", "top2", "top4", "bo")
 LIMIT, WINDOW = 4, 5.43
-DEADLINES = (12, 18, 22, 30, 60)
+DEADLINES = (12, 18, 22, 30, 60, 120, 180, 300)
 SEED = 91229
 STOP = -1
 
@@ -28,7 +28,7 @@ def read(file):
     return json.loads(file.read_text())
 
 
-def question(method, labels, a, seen):
+def question(method, labels, a, seen, remaining=()):
     """A is historical. Seen contains only this trajectory's revealed B samples."""
     start = next(iter(seen))
     f = seen[start].features
@@ -51,11 +51,11 @@ def question(method, labels, a, seen):
         lines.append("Past same workload, medians of 5 windows. Initial setting:")
         past.append(start)
         lines.append(row(start, a[start].metrics, METRICS[:3]))
-        if method in ("pair", "full"):
+        if method in ("pair", "full", "direct"):
             alt = reuse.path(a, start)[1]
             past.append(alt)
             lines.append("Best past alternative: " + row(alt, a[alt].metrics, METRICS[:3]))
-        if method == "full":
+        if method in ("full", "direct"):
             lines.append("Remaining past settings:")
             for i in labels:
                 if i not in past:
@@ -64,43 +64,80 @@ def question(method, labels, a, seen):
     lines.append(f"Current single measurements in order ({len(seen)} of {LIMIT} tests used):")
     lines.extend(row(i, trial.metrics, METRICS) for i, trial in seen.items())
     allowed = {"A00": STOP, **{v: i for i, v in labels.items() if i not in seen}}
-    lines.extend([
-        "Choose A00 to stop if further tests seem unnecessary, or one untested label to measure "
-        "next. You receive feedback after each test. Allowed: " + " ".join(allowed),
-        "Return only FINAL=Axx.",
-    ])
+    if remaining:
+        lines.append("Previous unexecuted plan: " + ",".join(labels[i] for i in remaining))
+    lines.append("Choose FINAL=A00 to stop if further tests seem unnecessary.")
+    if method == "direct":
+        lines.append("Otherwise choose one untested label to measure next. Return only FINAL=Axx.")
+    else:
+        count = LIMIT - len(seen)
+        lines.append(
+            f"Otherwise plan exactly {count} distinct untested settings in priority order. "
+            "Use the available history and current feedback. Only the first will be tested now. "
+            "After each result you may keep, revise or cancel the rest. Return only FINAL="
+            + ",".join(("Axx", "Ayy", "Azz")[:count]) + " with actual labels."
+        )
+    lines.append("Allowed: " + " ".join(allowed))
     evidence = dict(history=[s.trial.trial_id for i in past for s in a[i].samples],
-                    measured=[t.trial_id for t in seen.values()])
+                    measured=[t.trial_id for t in seen.values()], remaining=list(remaining))
     return "\n".join(lines), allowed, evidence
+
+
+def parse_plan(allowed, reply, expected):
+    """Accept only an explicit stop or a complete, legal ordering of remaining trials."""
+    if "error" in reply or reply.get("model") != expected:
+        return single_choice(allowed, reply, expected)
+    text = reply["raw"].strip()
+    if text.count("FINAL=") == 1:
+        text = text.splitlines()[-1].strip().removeprefix("FINAL=")
+    labels = [v.strip() for v in text.split(",")]
+    tested = len(GRID) - (len(allowed) - 1)  # A00 does not represent a setting
+    if reply["finish"] != "stop":
+        return None, "invalid_choice"
+    if labels == ["A00"]:
+        return [STOP], None
+    if len(labels) != LIMIT - tested or len(set(labels)) != len(labels) or any(
+        v not in allowed or allowed[v] == STOP for v in labels
+    ):
+        return None, "invalid_choice"
+    return [allowed[v] for v in labels], None
 
 
 def baseline(method, a, observed):
     start = next(iter(observed))
-    if method in ("bo", "bo_warm"):
-        prior = {i: v.metrics for i, v in a.items()} if method == "bo_warm" else None
-        return bayes.choose(observed, prior)
+    if method == "bo":
+        return bayes.choose(observed)
+    if method == "top2" and len(observed) == 2:
+        return None
     if method == "reuse" or (
         method == "prior_gap" and reuse.hit(a[start].metrics, threshold(a, 0.05))
     ):
         return None
-    if method not in ("top4", "prior_gap"):
+    if method not in ("top2", "top4", "prior_gap"):
         raise ValueError("unknown rule")
     return reuse.path(a, start)[len(observed)]
 
 
 def trajectory(key, case, method, folder, request, client=None, recorded=None):
     service, task, block = key
-    a, b, start, _ = case
+    a, b = case
     prefix = f"{service}-{task}-{block}"
     labels = menu_labels(f"{SEED}-{prefix}")
-    seen = {start: reuse.sample(b[start], block)}
-    costs, logs = [], []
+    seen = {REF: reuse.sample(b[REF], block)}
+    costs, logs, plans = [], [], []
     reason = "limit"
     while len(seen) < LIMIT:
         if method in MODELS:
             file = folder / f"{prefix}-{method}-{len(seen)}.json"
-            query = question(method, labels, a, seen)
-            pick = decide(file, query, request, None if file.exists() else client)
+            tail = plans[-1][1:] if plans else []
+            query = question(method, labels, a, seen, tail)
+            parse = single_choice if method == "direct" else parse_plan
+            choice = decide(file, query, request, None if file.exists() else client, parse=parse)
+            if method == "direct" or choice is None:
+                pick = choice
+            else:
+                plans.append(choice)
+                pick = choice[0]
             record = read(file)
             if any(x["error"] == "unverified_model" for x in record["attempts"]):
                 raise ValueError("unexpected response model")
@@ -121,7 +158,7 @@ def trajectory(key, case, method, folder, request, client=None, recorded=None):
             raise ValueError("invalid next measurement")
         seen[pick] = reuse.sample(b[pick], block)
     return dict(service=service, task=task, block=block, method=method, tried=list(seen),
-                costs=costs, logs=logs, reason=reason)
+                costs=costs, logs=logs, plans=plans, reason=reason)
 
 
 def budgets(tried, costs, window=WINDOW):
@@ -135,7 +172,7 @@ def budgets(tried, costs, window=WINDOW):
 
 
 def evaluate(trace, case, c):
-    a, b, _, _ = case
+    a, b = case
     if features(c) != features(a):
         raise ValueError("scoring workload changed")
     tried = trace["tried"]
@@ -156,7 +193,10 @@ def run(folder, cases, inputs, client=None):
         raise ValueError("missing decision lock")
     saved = read(plan) if plan.exists() else None
     req = model_request(client) if client else saved["request"]
-    manifest = dict(inputs=inputs, request=req, methods=list(MODELS + RULES), seed=SEED,
+    if client:
+        req.update(instructions="Use only the supplied evidence. Return only the requested FINAL line.",
+                   timeout=300)
+    manifest = dict(inputs=inputs, request=req, methods=list(MODELS + RULES), seed=SEED, start=REF,
                     limit=LIMIT, window=WINDOW, deadlines=list(DEADLINES))
     if saved is None:
         folder.mkdir(mode=0o700, exist_ok=True)
@@ -201,13 +241,16 @@ def main():
     infer = args.action == "infer"
     if infer == bool(args.heldout):
         p.error("provide --heldout only for scoring")
-    cases, inputs, _, seen = reuse.load_cases(args.archive)
+    cases, envs, seen = reuse.load_grids(args.archive)
+    inputs = {s: [digest(e) for e in pair] for s, pair in envs.items()}
     traces = run(args.output, cases, inputs, load_model() if infer else None)
     if infer:
         return
     grids, ids = {}, {}
     for s in inputs:
         table, env = source_bank(args.heldout / s / "validation", s, stage="validation")
+        if env["seed"] in {e["seed"] for e in envs[s]}:
+            raise ValueError("reused scoring seed")
         check_records(table, s, "heldout", None, seen)
         grids[s], ids[s] = table, digest(env)
     rows = []

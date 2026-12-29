@@ -141,7 +141,12 @@ def question(service, rate, burst, labels, history, trials, final):
     return "\n".join(filter(None, lines)), allowed, {"source": history[1], "measured": trace}
 
 
-def decide(path, query, request, client):
+def single_choice(allowed, reply, expected):
+    label, error = decode({"menu": allowed, "start": None}, {}, reply, expected)
+    return allowed.get(label), error
+
+
+def decide(path, query, request, client, *, parse=single_choice):
     """On audit, consume the exact replies without a client. Fail closed on mismatched evidence."""
     prompt, allowed, evidence = query
     record = {"prompt": prompt, "evidence": evidence, "attempts": []}
@@ -153,7 +158,7 @@ def decide(path, query, request, client):
             reply = ask(client, prompt, request)
         else:
             reply = saved["attempts"][len(record["attempts"])]["reply"]
-        label, error = decode({"menu": allowed, "start": None}, {}, reply, request["expected_model"])
+        choice, error = parse(allowed, reply, request["expected_model"])
         record["attempts"].append({"reply": reply, "error": error})
         if error == "http_error" and reply.get("status") in {401, 402, 403, 404}:
             if client is not None:
@@ -176,7 +181,7 @@ def decide(path, query, request, client):
         save(path, record)
     elif record != saved:
         raise ValueError(f"decision replay disagrees at {path}")
-    return allowed.get(label)
+    return choice
 
 
 def retests(lock, seed):
