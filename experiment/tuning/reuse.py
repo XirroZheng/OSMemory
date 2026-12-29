@@ -10,7 +10,7 @@ from statistics import mean
 from client import load_model
 from retrieval.tuning import matched_sources
 
-from .dataset import features
+from .dataset import check_records, features
 from .online import save, source_bank
 from .protocol import BLOCKS, GRID, METRICS, PATTERNS, TEST, digest, rank
 from .replay import run
@@ -86,14 +86,15 @@ def question(arm, sources, a, candidate, probe, reverse):
     return "\n".join(lines), choices, evidence
 
 
-def prepare(root):
-    queries, cases, manifests = {}, {}, {}
-    keys = [(s, w) for s in SERVICES for w in TEST]
+def load_cases(root):
+    cases, manifests, origins, seen = {}, {}, {}, set()
     for service in SERVICES:
         (bank, se), (past, ae), (feedback, be) = [
             source_bank(root / service / name, service, stage=name)
             for name in ("sources", "matrix", "validation")
         ]
+        for table, env in ((bank, se), (past, ae), (feedback, be)):
+            check_records(table, service, env["stage"], None, seen)
         manifests[service] = [digest(e) for e in (se, ae, be)]
         if len({se["seed"], ae["seed"], be["seed"]}) != 3:
             raise ValueError("reused seed")
@@ -104,14 +105,22 @@ def prepare(root):
             matched = matched_sources(bank, rank=rank, **features(a))
             (near, info), = matched["near"].items()
             far = next(iter(matched["far"].values())).winner
-            i = info.winner
+            origins[service, task] = bank[near]
             for block in BLOCK_IDS:
-                probe = sample(b[i], block)
-                key = service, task, block
-                reverse = (keys.index((service, task)) + block) % 2 == 0
-                cases[key] = a, b, i, far
-                for arm in ARMS:
-                    queries[(*key, arm)] = question(arm, bank[near], a, i, probe, reverse)
+                cases[service, task, block] = a, b, info.winner, far
+    return cases, manifests, origins, seen
+
+
+def prepare(root):
+    cases, manifests, origins, _ = load_cases(root)
+    queries = {}
+    for (service, task, block), (a, b, i, _) in cases.items():
+        probe = sample(b[i], block)
+        reverse = (list(origins).index((service, task)) + block) % 2 == 0
+        for arm in ARMS:
+            queries[service, task, block, arm] = question(
+                arm, origins[service, task], a, i, probe, reverse
+            )
     return queries, cases, manifests
 
 
