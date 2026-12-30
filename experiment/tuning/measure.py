@@ -39,7 +39,7 @@ from .protocol import (
 FIELDS = ["linux.cgroup.cpu." + x for x in ("max", "weight", "stat", "pressure")]
 
 
-def check_settings(ctx, readback):
+def check_settings(ctx, readback, batch_weight=None):
     actual = {
         r["parameter_id"].removeprefix("linux.cgroup."): r["value"]
         for r in ctx["records"]
@@ -47,6 +47,11 @@ def check_settings(ctx, readback):
     }
     if actual != readback:
         raise ValueError("foreground settings changed during measurement")
+    if batch_weight is not None:
+        weights = [r["value"] for r in ctx["records"] if r["parameter_id"] == FIELDS[1]
+                   and Path(r["target"]["locator"]["path"]).name == "batch"]
+        if weights != [str(batch_weight)]:
+            raise ValueError("batch weight changed during measurement")
 
 
 def trial_result(row):
@@ -217,8 +222,10 @@ def _windows(args):
         results = stack.enter_context((out / "rows.jsonl").open("x"))
         driver_args = (args.load, args.service, sock, counter)
 
-        def measure(block, name, rate, burst, i, seed, *, prior=None, root=None):
+        def measure(block, name, rate, burst, i, seed, *, prior=None, root=None, batch_weight=None):
             root = out / "memory" if root is None else Path(root).resolve()
+            if batch_weight is not None:
+                (bg / "cpu.weight").write_text(str(batch_weight))
             readback = configure(i)
             if prior is not None:
                 old_rate, old_burst = prior
@@ -228,12 +235,12 @@ def _windows(args):
                 command(*cmd, str(args.warm))
             time.sleep(0.05 + random.Random(seed).random() * 0.1)
             pre = capture()
-            check_settings(pre, readback)
+            check_settings(pre, readback, batch_weight)
             before = steal()
             y = json.loads(command(*cmd, str(args.seconds)))
             stolen = steal() - before
             post = capture()
-            check_settings(post, readback)
+            check_settings(post, readback, batch_weight)
             if worker.poll() is not None or server.poll() is not None or pre["observer"] != post["observer"]:
                 raise RuntimeError("instance changed")
             row = dict(
@@ -249,7 +256,9 @@ def _windows(args):
                 steal_ticks=stolen,
                 **y,
             )
-            if args.mode == "online":
+            if batch_weight is not None:
+                row["batch_weight"] = batch_weight
+            if args.mode == "online" or batch_weight is not None:
                 row["store"] = os.path.relpath(root, out)
                 row["prior"] = prior
             elif prior is not None:
@@ -289,8 +298,9 @@ def live(args):
     """Yield a single-window actuator. Each call returns the trial and its L3 endpoints."""
     with _windows(args) as measure:
 
-        def take(block, name, rate, burst, i, seed, *, prior=None, root=None):
-            archived, _ = measure(block, name, rate, burst, i, seed, prior=prior, root=root)
+        def take(block, name, rate, burst, i, seed, *, prior=None, root=None, batch_weight=None):
+            archived, _ = measure(block, name, rate, burst, i, seed, prior=prior, root=root,
+                                  batch_weight=batch_weight)
             return archived
 
         yield take

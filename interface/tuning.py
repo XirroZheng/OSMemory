@@ -42,3 +42,54 @@ def render_trials(trials, *, labels, config_key, values):
         lines.append(f"{labels[key]} {values(trial.metrics)}")
         trace.append({"trial": trial.trial_id, "snapshots": [sample.before, sample.after], "config": key})
     return "\n".join(lines), trace
+
+
+class TrialTools:
+    """Read-only, per-question views over authorized historical sources and replay samples."""
+
+    def __init__(self, samples, history, *, description="", limit=3):
+        self.samples, self.history = samples, history
+        self.description, self.limit = description, limit
+        self.used = set()
+
+    def for_question(self):
+        return TrialTools(self.samples, self.history, description=self.description, limit=self.limit)
+
+    def definitions(self):
+        def tool(name, key, choices, description):
+            return dict(name=name, description=description, parameters=dict(
+                type="object", properties={key: dict(type="string", enum=sorted(choices))},
+                required=[key], additionalProperties=False))
+
+        definitions = [tool("measure", "label", self.samples,
+                            f"Replay a new current measurement. Up to {self.limit} distinct labels.")]
+        if self.history:
+            definitions.append(tool("history", "source", self.history, self.description))
+        return definitions
+
+    def invoke(self, name, arguments):
+        import json
+        from .output import failure
+        from .tools import _unique
+
+        try:
+            args = json.loads(arguments, object_pairs_hook=_unique)
+            if not isinstance(args, dict) or len(args) != 1:
+                raise ValueError
+            if name == "measure":
+                label = args["label"]
+                data = self.samples[label]
+                if label in self.used or len(self.used) >= self.limit:
+                    return failure(name, "not_available")
+                self.used.add(label)
+            elif name == "history":
+                data = self.history[args["source"]]
+            else:
+                raise ValueError
+        except (ValueError, RecursionError, KeyError, TypeError):
+            return failure(name, "invalid_request")
+        return dict(operation=name, status="ok", data=data, error=None, meta={})
+
+    @staticmethod
+    def snapshot_ids(reply):
+        return []  # Trial labels resolve through the host's frozen archive, never through model input.
