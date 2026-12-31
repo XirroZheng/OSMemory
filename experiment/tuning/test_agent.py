@@ -70,11 +70,23 @@ class AgentTest(TestCase):
         self.assertTrue(all(not call.kwargs["history"] for call in model.turn.call_args_list))
         for row in rows:
             agent.score(row, self.b)
-        with patch.object(agent, "effect", return_value=[0, 0, 0]):
-            self.assertEqual(agent.summary(rows)["counts"]["given"]["retrieved"], 1)
+        self.assertEqual(agent.summary(rows)["counts"]["given"]["retrieved"], 1)
+        for row in rows:
+            row["success"] = int(row["arm"] == "memory")
+        self.assertEqual(agent.summary(rows)["memory_minus"]["table"]["delta_and_interval_pp"],
+                         [100, 100, 100])
         (self.out / "locked.json").write_text("[]")
         with self.assertRaisesRegex(ValueError, "lock"):
             agent.run(self.out, jobs, {})
+
+    def test_intervals_keep_observed_workloads_and_all_blocks_within_service(self):
+        changes = {(s, w, b): d for s, w, pair in (
+            ("redis", "R21", (1, 0)), ("redis", "R22", (-1, 0)), ("nginx", "R21", (1, 1))
+        ) for b, d in enumerate(pair)}
+        self.assertEqual(agent.effect(changes), [33.33, 0, 66.67])
+        changes.popitem()
+        with self.assertRaisesRegex(ValueError, "block counts"):
+            agent.effect(changes)
 
     def test_tool_batch_over_budget_is_not_evidence(self):
         model = client("m", "")

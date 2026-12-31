@@ -12,8 +12,8 @@ from client import Budget, ask, load_model
 from . import agent_tuning, restore
 from .dataset import check_records, features
 from .online import save, source_bank
+from .paired import effect
 from .protocol import TEST, digest
-from .replay import effect
 from .reuse import BLOCK_IDS, hit, load_grids
 from .scoring import threshold, write_csv
 from .services import SERVICES

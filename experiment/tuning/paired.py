@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from .deployment import audit
@@ -33,6 +33,19 @@ def interval(groups):
             upper = value
             break
     return lower, upper
+
+
+def effect(changes):
+    """Resample observed workloads within services, keeping all their blocks together."""
+    groups = defaultdict(Counter)
+    sizes = Counter()
+    for (service, workload, _), change in changes.items():
+        groups[service][workload] += change
+        sizes[service, workload] += 1
+    if len(set(sizes.values())) != 1:
+        raise ValueError("expected equal nonzero block counts per workload")
+    bounds = interval(g.values() for g in groups.values())
+    return [round(n * (100 / len(changes)), 2) for n in (sum(changes.values()), *bounds)]
 
 
 def summarize(pairs):

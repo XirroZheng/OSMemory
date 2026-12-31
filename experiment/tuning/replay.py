@@ -28,7 +28,7 @@ from .online import (
     save,
     source_bank,
 )
-from .paired import interval, paired
+from .paired import effect, paired
 from .protocol import config_id, digest, rank
 from .scoring import write_csv
 from .services import SERVICES
@@ -136,16 +136,6 @@ def disagreement(left, right=None):
     """Unordered within-condition pairs, or all pairs across two conditions."""
     pairs = combinations(left, 2) if right is None else product(left, right)
     return mean(a != b for a, b in pairs)
-
-
-def effect(changes):
-    """Exact service-stratified resampling, keeping both trajectories and all passes together."""
-    groups = [
-        [sum(x for (s, t, _), x in changes.items() if s == service and t == task) for task in TEST]
-        for service in SERVICES
-    ]
-    scale = 100 / len(changes)
-    return [round(n * scale, 2) for n in (sum(changes.values()), *interval(groups))]
 
 
 def summary(rows):
