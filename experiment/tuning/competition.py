@@ -21,8 +21,9 @@ WEIGHTS = ("100", "200")
 BLOCKS = (1, 2, 3)
 
 
-def schedule(stage, cap, seed):
-    traffic = [t for t in workloads("matrix", cap) if t[0] in TASKS]
+def schedule(stage, cap, seed, tasks=None):
+    tasks = TASKS if tasks is None else tasks
+    traffic = [t for t in workloads("matrix", cap) if t[0] in tasks]
     configs = (REF,) if stage == "B" else range(len(GRID))
     for block in BLOCKS:
         order, request = block_seeds(seed + 1000 * "ABC".index(stage), block)
@@ -32,9 +33,10 @@ def schedule(stage, cap, seed):
             yield weight, (block, task, rate, burst, i, request)
 
 
-def collect(args, take, stage, seen):
-    captured = {w: {t: [] for t in TASKS} for w in WEIGHTS}
-    for weight, job in schedule(stage, args.cap, args.seed):
+def collect(args, take, stage, seen, *, tasks=None):
+    tasks = TASKS if tasks is None else tasks
+    captured = {w: {t: [] for t in tasks} for w in WEIGHTS}
+    for weight, job in schedule(stage, args.cap, args.seed, tasks):
         root = args.output / stage / weight / "memory"
         try:
             sample = take(*job, root=root, batch_weight=int(weight))
@@ -47,7 +49,7 @@ def collect(args, take, stage, seen):
     grids = {}
     for w in WEIGHTS:
         name = "profile" if stage == "B" else "matrix"
-        grid, actual = read_stage(args.output / stage / w, TASKS, name, args.service, BLOCKS)
+        grid, actual = read_stage(args.output / stage / w, tasks, name, args.service, BLOCKS)
         if actual != {t: trial_digest(samples) for t, samples in captured[w].items()}:
             raise ValueError("L3 trial mismatch")
         check_records(grid, args.service, stage, None, seen)
