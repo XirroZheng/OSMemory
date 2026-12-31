@@ -75,3 +75,70 @@ class AgentTest(TestCase):
         (self.out / "locked.json").write_text("[]")
         with self.assertRaisesRegex(ValueError, "lock"):
             agent.run(self.out, jobs, {})
+
+    def test_tool_batch_over_budget_is_not_evidence(self):
+        model = client("m", "")
+        model.turn.return_value = Turn("m", "", tuple(
+            ToolCall(w, "history", json.dumps({"source": w})) for w in ("R22", "R23")
+        ))
+        from interface.output import wire
+        _, tools, _ = self.build("memory")
+        one = len(wire(tools.invoke("history", '{"source":"R22"}')))
+        with patch.object(agent, "BUDGET", agent.Budget(max_tool_bytes=one)):
+            row = agent.session(self.out / "budget.json", self.build, "memory", model)
+        self.assertEqual((row["stop"], row["calls"], row["retrieved"]), ("byte_limit", 2, 0))
+
+    def test_main_with_real_load_grids_pilot_resume_and_offline_score(self):
+        from . import dataset, measure, protocol, replay, reuse, test_measure
+
+        fixture = test_measure.LiveTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        ab, c = self.out / "ab", self.out / "c"
+        for module in (agent, replay, reuse):
+            self.enterContext(patch.object(module, "SERVICES", ("redis",)))
+        # Reduce only the menu size. Keep real archives, all workloads, five blocks and the CLI.
+        configs = (0, 1, REF)
+        self.enterContext(patch.object(dataset, "GRID", configs))
+        self.enterContext(patch.object(measure.time, "sleep"))
+        for seed, (root, stage) in enumerate(((ab, "matrix"), (ab, "validation"), (c, "validation"))):
+            args = fixture.args
+            args.output = root / "redis" / stage
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.seed, args.mode = seed, stage
+            with measure.live(args) as take:
+                for block in protocol.BLOCKS[stage]:
+                    for task, rate, burst in protocol.workloads(stage, args.cap):
+                        for i in configs:
+                            take(block, task, rate, burst, i, seed)
+
+        def turn(prompt, *, tools, history, **kwargs):
+            if "history" in {t["name"] for t in tools} and not history:
+                options = next(t for t in tools if t["name"] == "history")
+                sources = options["parameters"]["properties"]["source"]["enum"]
+                self.assertEqual(len([w for w in sources if w.startswith("R")]), len(protocol.TEST) - 1)
+                source = "state" if "state" in sources else sources[0]
+                return Turn("m", "", (ToolCall("q", "history", json.dumps({"source": source})),))
+            if "Current reference" in prompt:
+                label = prompt.split("Current reference ")[1].split()[0]
+                return Turn("m", f"FINAL={label}@NOW")
+            return Turn("m", "FINAL=UNKNOWN")
+
+        model = client("m", "")
+        model.turn.side_effect = turn
+        out = self.out / "sessions"
+        argv = [str(ab), str(out), "--blocks", "1"]
+        with patch.object(agent, "load_model", return_value=model):
+            agent.main(argv + ["--pilot"])
+            self.assertFalse((out / "locked.json").exists())
+            self.assertEqual(len(json.loads((out / "pilot.json").read_text())), 10)
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                agent.main([str(ab), str(out)])
+            agent.main(argv)
+        self.assertEqual(sum(not call.kwargs["history"] for call in model.turn.call_args_list), 80)
+        with patch.object(agent, "load_model", side_effect=AssertionError):
+            agent.main(argv + ["--heldout", str(c)])
+        report = json.loads((out / "summary.json").read_text())
+        self.assertEqual(report["restore"]["n"], 8)
+        self.assertEqual(report["tune"]["counts"]["memory"]["retrieved"], 8)
+        self.assertEqual(report["tune"]["counts"]["current"]["success"], 8)

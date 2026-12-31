@@ -14,7 +14,7 @@ from .dataset import check_records, features
 from .online import save, source_bank
 from .protocol import TEST, digest
 from .replay import effect
-from .reuse import hit, load_grids
+from .reuse import BLOCK_IDS, hit, load_grids
 from .scoring import threshold, write_csv
 from .services import SERVICES
 
@@ -74,8 +74,9 @@ def session(path, question, arm, model):
                 if bound is None or digest(bound.invoke(call["name"], call["arguments"])) != digest(call["reply"]):
                     raise ValueError("tool evidence changed")
     calls = attempts[-1]["calls"]
-    # The triggering reply was produced but never sent to the model.
-    replies = [c["reply"] for c in (calls[:-1] if last["stop_reason"] == "byte_limit" else calls)]
+    # A batch interrupted by a budget limit never reaches another model turn.
+    replies = [c["reply"] for c, step in zip(calls, last["tool_calls"], strict=True)
+               if step["round"] < last["rounds"]]
     ok = last["stop_reason"] == "stop"
     grades = grade(last["answer"] if ok else "", replies)
     if "tests" in grades:
@@ -87,17 +88,18 @@ def session(path, question, arm, model):
                 tool_bytes=sum(r["tool_bytes"] for r in results), **grades)
 
 
-def run(out, jobs, inputs, model=None):
+def run(out, jobs, inputs, model=None, *, pilot=False):
     plan = out / "plan.json"
+    inputs = digest([inputs, sorted(jobs)])
     if model:
         out.mkdir(exist_ok=True)
         manifest = dict(model=model.model, effort=model.reasoning_effort, protocol=model.protocol,
-                        endpoint=model.endpoint_sha256, inputs=digest(inputs), budget=vars(BUDGET))
+                        endpoint=model.endpoint_sha256, inputs=inputs, budget=vars(BUDGET))
         if not plan.exists():
             save(plan, manifest)
         if json.loads(plan.read_text()) != manifest:
             raise ValueError("model or inputs changed")
-    elif json.loads(plan.read_text())["inputs"] != digest(inputs):
+    elif json.loads(plan.read_text())["inputs"] != inputs:
         raise ValueError("inputs changed")
 
     def work(key):
@@ -107,6 +109,10 @@ def run(out, jobs, inputs, model=None):
         return dict(task=task, service=service, workload=w, block=block, arm=arm, **metrics)
 
     keys = [(*key, arm) for key in sorted(jobs) for arm in ARMS]
+    if pilot:
+        keys = [k for k in keys if k[1:3] == (SERVICES[0], TEST[0]) and k[3] in (0, BLOCK_IDS[0])]
+        if len(keys) != 2 * len(ARMS):
+            raise ValueError("pilot requires one restore and one tuning case in all arms")
     random.Random(93130).shuffle(keys)
     rows = []
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -116,7 +122,7 @@ def run(out, jobs, inputs, model=None):
                 raise RuntimeError("20 consecutive unavailable sessions")
             if model and (len(rows) % 20 == 0 or len(rows) == len(keys)):
                 print(len(rows), "/", len(keys), flush=True)
-    lock = out / "locked.json"
+    lock = out / ("pilot.json" if pilot else "locked.json")
     if model and not lock.exists():
         save(lock, rows)
     if json.loads(lock.read_text()) != rows:
@@ -160,21 +166,31 @@ def summary(rows):
     return dict(n=len(keys), counts=counts, memory_minus=contrasts)
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("archive", type=Path)
     p.add_argument("output", type=Path)
-    p.add_argument("--heldout", type=Path)
-    args = p.parse_args()
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--heldout", type=Path, help="verify all sessions and score against C offline")
+    mode.add_argument("--pilot", action="store_true", help="run and verify one case of each kind without C")
+    p.add_argument("--blocks", type=int, choices=range(1, len(BLOCK_IDS) + 1), default=len(BLOCK_IDS),
+                   help="use the first N feedback blocks per target")
+    args = p.parse_args(argv)
     cases, inputs, seen = load_grids(args.archive)
-    jobs = {("tune", s, w, b): agent_tuning.build(a, feedback, b)
-            for (s, w, b), (a, feedback) in cases.items()}
+    jobs = {}
     for service in SERVICES:
         folder = args.archive / service / "matrix"
-        tables = {w: cases[service, w, 1][0] for w in TEST}
+        # load_grids stores one workload per case. Retrieval needs the entire service bank.
+        tables = {w: cases[service, w, BLOCK_IDS[0]][0] for w in TEST}
+        for w in TEST:
+            for b in BLOCK_IDS[:args.blocks]:
+                feedback = cases[service, w, b][1]
+                jobs["tune", service, w, b] = agent_tuning.build(tables, feedback, b)
         for name, question in restore.build(folder, service, tables).items():
             jobs["restore", service, name, 0] = question
-    rows = run(args.output, jobs, inputs, None if args.heldout else load_model())
+    rows = run(args.output, jobs, inputs, None if args.heldout else load_model(), pilot=args.pilot)
+    if args.pilot:
+        run(args.output, jobs, inputs, pilot=True)
     if not args.heldout:
         return
     report = {}
@@ -183,7 +199,7 @@ def main():
         table, env = source_bank(args.heldout / service / "validation", service, stage="validation")
         check_records(table, service, "C", None, seen)
         if env["seed"] in {e["seed"] for e in inputs[service]} or any(
-            features(table[w]) != features(cases[service, w, 1][0]) for w in TEST
+            features(table[w]) != features(cases[service, w, BLOCK_IDS[0]][0]) for w in TEST
         ):
             raise ValueError("invalid heldout grid")
         grids[service] = table
