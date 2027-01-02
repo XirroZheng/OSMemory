@@ -96,10 +96,38 @@ class AccumulationTest(TestCase):
         with self.assertRaisesRegex(ValueError, "evidence"):
             a.main(["score", *argv])
         self.assertFalse((folder / "acceptance").exists())
+        for field in ("model", "prompt_digest"):
+            modified = json.loads(original)
+            row = next(r for r in modified if r["arm"] == "memory")
+            row["response"][field] = "changed"
+            lock.write_text(json.dumps(modified))
+            with self.assertRaisesRegex(ValueError, "model or prompt"):
+                a.audit(folder, "redis", 200000, 3)
         lock.write_text(original)
         with patch.object(a, "load_model", side_effect=AssertionError):
             a.main(["score", *argv])
             a.main(["summarize", str(root)])
+            self.assertEqual(len(a.verify(folder, "redis")), len(rows))
+        env = folder / "acceptance" / "environment.json"
+        saved = env.read_text()
+        env.write_text(json.dumps(json.loads(saved) | {"kernel": "different"}))
+        with self.assertRaisesRegex(ValueError, "environment changed: kernel"):
+            a.verify(folder, "redis")
+        env.write_text(saved)
+        windows = folder / "acceptance" / "rows.jsonl"
+        archive = windows.read_text()
+        first, rest = archive.split("\n", 1)
+        windows.write_text(json.dumps(json.loads(first) | {"batch_weight": 999}) + "\n" + rest)
+        with self.assertRaisesRegex(ValueError, "schedule or weight"):
+            a.verify(folder, "redis")
+        windows.write_text(archive)
+        result = folder / "results.json"
+        data = json.loads(result.read_text())
+        data["outcomes"][0]["success"] ^= 1
+        data["checksum"] = a.digest(data["outcomes"])
+        result.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "acceptance scores"):
+            a.verify(folder, "redis")
         report = json.loads((root / "summary.json").read_text())
         self.assertEqual(report["early"]["counts"]["handoff"]["tests"], 4)
         self.assertEqual(report["late"]["counts"]["memory"]["success"], 1)

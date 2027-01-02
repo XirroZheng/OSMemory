@@ -16,6 +16,7 @@ from retrieval.tuning import Evidence, probe_distances
 
 from . import competition, measure
 from .agent import BUDGET
+from .dataset import read_stage
 from .online import menu_labels, save
 from .paired import effect
 from .protocol import GRID, METRICS, OBJECTIVE, PATTERNS, REF, config_id, digest, rank, trial_digest, workloads
@@ -111,19 +112,25 @@ class Measurements(TrialTools):
         return reply
 
 
-def decide(model, labels, probe, view, take):
+def build_prompt(labels, probe, view):
     f = probe.features
-    prompt = (
+    # Journal serialization sorts keys. Reproduce the live measurement's field order.
+    metrics = {k: probe.metrics[k] for k in METRICS}
+    return (
         f"Tune {f['service']} {f['rate']} GET/s {PATTERNS[f['burst']]} with varying CPU competition. "
         "Minimize fresh p99_ms within 5% of the best feasible. Require ontime_pct >=99 and batch_p05 >=3500. "
         "Prefer fewer tests. Menu label=CPU period ms/weight/quota% "
         + " ".join(f"{v}={'/'.join(map(str, GRID[i]))}" for i, v in labels.items())
-        + f"\nMeasured now {labels[REF]} {probe.metrics}. This counts as one test."
+        + f"\nMeasured now {labels[REF]} {metrics}. This counts as one test."
         + "\nPast traffic (burst 0 steady, 1 burst, 2 pulse) and observations, n repeats use medians: "
         + json.dumps(view, separators=(",", ":"))
         + "\nTake zero to three more distinct measurements. Stop early if ready. "
         "Reply only FINAL=Axx using a label measured on this task."
     )
+
+
+def decide(model, labels, probe, view, take):
+    prompt = build_prompt(labels, probe, view)
     result = ask(model, prompt, tools=Measurements(labels, take), budget=BUDGET, expected_model=model.model)
     result["prompt_digest"] = digest(prompt)
     if result["http_status"] in (401, 402, 403, 404) or result["stop_reason"] == "unverified_model":
@@ -201,7 +208,8 @@ def audit(folder, service, cap, seed):
     rows = json.loads((folder / "locked.json").read_text())
     plan = json.loads((folder / "plan.json").read_text())
     expected = [(e, b, t, w, a) for e, b, t, _, _, w, arms in schedule(cap, seed) for a in arms]
-    if (env["status"] or (env["service"], env["cap"], env["seed"]) != (service, cap, seed)
+    if (env["status"] or env["stage"] != "accumulation" or plan["budget"] != vars(BUDGET)
+            or (env["service"], env["cap"], env["seed"]) != (service, cap, seed)
             or [tuple(r[k] for k in ("epoch", "step", "task", "weight", "arm")) for r in rows] != expected
             or digest(plan["schedule"]) != digest(list(schedule(cap, seed)))):
         raise ValueError("invalid sequence")
@@ -214,7 +222,7 @@ def audit(folder, service, cap, seed):
         samples = bank[arm]
         now = [s for s in samples if s.trial.block == step]
         by_id = {s.trial.trial_id: s for s in now}
-        if (set(by_id) != set(r["trials"]) or len(now) != r["tests"] or not 1 <= len(now) <= 4
+        if ([x.trial.trial_id for x in now] != r["trials"] or len(now) != r["tests"] or not 1 <= len(now) <= 4
                 or any(x.trial.workload != r["task"] for x in now)):
             raise ValueError("unmatched measurements")
         probe = by_id[r["trials"][0]].trial
@@ -224,9 +232,23 @@ def audit(folder, service, cap, seed):
         labels = menu_labels(seed + step)
         view, evidence = history(arm, past, probe, labels)
         configs = {config_id(s.trial.settings) for s in now}
+        response = r["response"]
+        if arm == "handoff" and r["epoch"] <= HALF:
+            order = [REF] + [i for i in labels if i != REF][:3]
+            actual = [config_id(by_id[tid].trial.settings) for tid in r["trials"]]
+            best = min(now, key=lambda x: (rank(x.trial.metrics), config_id(x.trial.settings)))
+            if (order != actual or response["stop_reason"] != "rule"
+                    or r["config"] != config_id(best.trial.settings)):
+                raise ValueError("invalid handoff rule")
+        elif (response["stop_reason"] == "rule"
+              or response.get("model") not in (None, plan["model"])
+              or (response["stop_reason"] == "stop" and response.get("model") != plan["model"])
+              or response.get("prompt_digest") != digest(build_prompt(labels, probe, view))):
+            raise ValueError("decision model or prompt changed")
         if (config_id(probe.settings) != REF or len(configs) != len(now)
                 or selection(r["response"], labels, configs, view) != (r["config"], r["reuse"])
-                or digest(view) != r["view"] or evidence != r["evidence"]):
+                or digest(view) != r["view"] or evidence != r["evidence"]
+                or r != json.loads((folder / f"{step:02}-{arm}.json").read_text())):
             raise ValueError("decision or historical evidence mismatch")
     return rows
 
@@ -237,6 +259,22 @@ def score(args):
     args.output = folder / "acceptance"
     with measure.live(args) as take:
         grids = competition.collect(args, take, "C", set(), tasks=TASKS)
+    check_environment(folder)
+    outcomes = evaluate(rows, grids)
+    save(folder / "results.json", dict(lock=digest(rows), outcomes=outcomes, checksum=digest(outcomes)))
+
+
+def check_environment(folder):
+    run, acceptance = [json.loads((d / "environment.json").read_text())
+                       for d in (folder, folder / "acceptance")]
+    for key in ("service", "stage", "cap", "seed", "git", "status", "version", "kernel",
+                "boot", "seconds", "warm", "python", "sha256"):
+        if run[key] != acceptance[key]:
+            raise ValueError(f"acceptance environment changed: {key}")
+    return acceptance
+
+
+def evaluate(rows, grids):
     outcomes = []
     for r in rows:
         table = grids[str(r["weight"])][r["task"]]
@@ -245,21 +283,50 @@ def score(args):
         success = int(bool(feasible and m and not rank(m)[0] and m["p99_ms"] <= 1.05 * min(feasible)))
         outcomes.append({k: v for k, v in r.items() if k not in ("evidence", "response", "trials", "view")} |
                         dict(success=success, no_feasible=int(not feasible), wrong_reuse=r["reuse"] * (1 - success)))
-    save(folder / "results.json", dict(lock=digest(rows), outcomes=outcomes, checksum=digest(outcomes)))
+    return outcomes
+
+
+def verify(folder, service):
+    """Replay the original lock and independently rescore archived acceptance trials."""
+    env = check_environment(folder)
+    rows = audit(folder, service, env["cap"], env["seed"])
+    data = json.loads((folder / "results.json").read_text())
+    grids, all_samples, assigned = {}, defaultdict(list), {}
+    for weight in competition.WEIGHTS:
+        stage = folder / "acceptance" / "C" / weight
+        grid, _ = read_stage(stage, TASKS, "matrix", service, competition.BLOCKS)
+        grids[weight] = grid
+        for task, table in grid.items():
+            for config, evidence in table.items():
+                for sample in evidence.samples:
+                    all_samples[task].append(sample)
+                    assigned[weight, task, sample.trial.block, config] = sample.trial.trial_id
+    # The aggregate digest spans both weights. Bind each trial to its scheduled condition too.
+    jobs = competition.schedule("C", env["cap"], env["seed"], TASKS)
+    with (folder / "acceptance" / "rows.jsonl").open() as stream:
+        for (weight, (block, task, rate, burst, i, seed)), line in zip(jobs, stream, strict=True):
+            row = json.loads(line)
+            expected = (int(weight), block, task, rate, burst, i, seed, assigned[weight, task, block, i])
+            keys = ("batch_weight", "block", "workload", "rate", "burst", "config", "seed", "trial")
+            if tuple(row[k] for k in keys) != expected:
+                raise ValueError("acceptance schedule or weight changed")
+    if {t: trial_digest(xs) for t, xs in all_samples.items()} != env["trials"]:
+        raise ValueError("acceptance archive changed")
+    outcomes = evaluate(rows, grids)
+    if (data["lock"] != digest(rows) or data["checksum"] != digest(outcomes)
+            or data["outcomes"] != outcomes):
+        raise ValueError("decision lock or acceptance scores changed")
+    return outcomes
 
 
 def summarize(root):
     rows, storage, plans = [], {}, set()
     for s in SERVICES:
         folder = root / s
-        data = json.loads((folder / "results.json").read_text())
         plan = json.loads((folder / "plan.json").read_text())
         plan.pop("schedule")
         plans.add(digest(plan))
-        if (data["lock"] != digest(json.loads((folder / "locked.json").read_text()))
-                or data["checksum"] != digest(data["outcomes"])):
-            raise ValueError("modified run")
-        rows.extend(dict(service=s, **r) for r in data["outcomes"])
+        rows.extend(dict(service=s, **r) for r in verify(folder, s))
         storage[s] = {a: sum(p.stat().st_size for p in (folder / a).rglob("*") if p.is_file()) for a in POST}
     if len(plans) != 1:
         raise ValueError("inconsistent model or budget")
@@ -289,7 +356,7 @@ def summarize(root):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("run", "score", "summarize"))
+    p.add_argument("action", choices=("run", "score", "summarize", "verify"))
     p.add_argument("output", type=Path)
     p.add_argument("--service", choices=SERVICES)
     p.add_argument("--binary", type=Path)
@@ -297,6 +364,10 @@ def main(argv=None):
     p.add_argument("--cap", type=int)
     p.add_argument("--seed", type=int)
     args = p.parse_args(argv)
+    if args.action == "verify":
+        for service in SERVICES:
+            print(service, len(verify(args.output / service, service)), "verified decisions")
+        return
     if args.action == "summarize":
         return summarize(args.output)
     if not all((args.service, args.binary, args.load, args.cap, args.seed)):
