@@ -286,7 +286,7 @@ def evaluate(rows, grids):
     return outcomes
 
 
-def verify(folder, service):
+def _verified_run(folder, service):
     """Replay the original lock and independently rescore archived acceptance trials."""
     env = check_environment(folder)
     rows = audit(folder, service, env["cap"], env["seed"])
@@ -316,20 +316,82 @@ def verify(folder, service):
     if (data["lock"] != digest(rows) or data["checksum"] != digest(outcomes)
             or data["outcomes"] != outcomes):
         raise ValueError("decision lock or acceptance scores changed")
-    return outcomes
+    return rows, grids, outcomes
+
+
+def verify(folder, service):
+    return _verified_run(folder, service)[2]
+
+
+def budget_curve(samples, grid):
+    """Pick from visible measurements only. Keep the first on ties and carry forward early stops."""
+    ids = [config_id(x.trial.settings) for x in samples]
+    if not 1 <= len(ids) <= 4 or ids[0] != REF or len(set(ids)) != len(ids):
+        raise ValueError("expected reference followed by up to three distinct measurements")
+    best = min((e.metrics["p99_ms"] for e in grid.values() if not rank(e.metrics)[0]), default=None)
+    points = []
+    for n in range(1, 5):
+        selected = min(samples[:n], key=lambda x: rank(x.trial.metrics))
+        i = config_id(selected.trial.settings)
+        e = grid[i]
+        passed = sum(not rank(x.trial.metrics)[0] for x in e.samples)
+        success = int(best is not None and not rank(e.metrics)[0] and e.metrics["p99_ms"] <= 1.05 * best)
+        points.append(dict(config=i, tests=min(n, len(ids)), success=success,
+                           passing_windows=passed, windows=len(e.samples)))
+    return points
+
+
+def _check_plans(root):
+    plans = set()
+    for service in SERVICES:
+        plan = json.loads((root / service / "plan.json").read_text())
+        plan.pop("schedule")
+        plans.add(digest(plan))
+    if len(plans) != 1:
+        raise ValueError("inconsistent model or budget")
+
+
+def budgets(root):
+    """Replay both phases. The host can still use measured feedback if the agent's final reply failed."""
+    _check_plans(root)
+    phases = {phase: defaultdict(dict) for phase in ("early", "late")}
+    for service in SERVICES:
+        folder = root / service
+        rows, grids, outcomes = _verified_run(folder, service)
+        records = {arm: {x.trial.trial_id: x for x in read(folder, service, arm)} for arm in POST}
+        for r, final in zip(rows, outcomes, strict=True):
+            arm = r["arm"]
+            samples = [records[arm][tid] for tid in r["trials"]]
+            grid = grids[str(r["weight"])][r["task"]]
+            key = service, r["task"], r["epoch"]
+            groups = phases["early" if r["epoch"] <= HALF else "late"]
+            groups[arm][key] = budget_curve(samples, grid), final
+    return {phase: _budget_summary(groups) for phase, groups in phases.items()}
+
+
+def _budget_summary(groups):
+    summary = {}
+    for arm, rows in groups.items():
+        points = []
+        for n in range(4):
+            counts = [curve[n] for curve, _ in rows.values()]
+            delta = {k: curve[n]["success"] - groups["current"][k][0][n]["success"]
+                     for k, (curve, _) in rows.items()}
+            totals = {k: sum(x[k] for x in counts) for k in ("success", "tests", "passing_windows", "windows")}
+            points.append(dict(budget=n + 1, **totals, delta_vs_current_pp=effect(delta)))
+        finals = [final for _, final in rows.values()]
+        summary[arm] = dict(n=len(rows), prefixes=points, final_success=sum(r["success"] for r in finals),
+                            invalid=sum(r["config"] is None for r in finals))
+    return summary
 
 
 def summarize(root):
-    rows, storage, plans = [], {}, set()
+    _check_plans(root)
+    rows, storage = [], {}
     for s in SERVICES:
         folder = root / s
-        plan = json.loads((folder / "plan.json").read_text())
-        plan.pop("schedule")
-        plans.add(digest(plan))
         rows.extend(dict(service=s, **r) for r in verify(folder, s))
         storage[s] = {a: sum(p.stat().st_size for p in (folder / a).rglob("*") if p.is_file()) for a in POST}
-    if len(plans) != 1:
-        raise ValueError("inconsistent model or budget")
     report = {}
     for phase, epochs, arms in (("early", range(1, HALF + 1), ARMS), ("late", range(HALF + 1, len(WEIGHTS) + 1), POST)):
         keys = {(s, t, e) for s in SERVICES for t in TASKS for e in epochs}
@@ -356,7 +418,7 @@ def summarize(root):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("run", "score", "summarize", "verify"))
+    p.add_argument("action", choices=("run", "score", "summarize", "verify", "budgets"))
     p.add_argument("output", type=Path)
     p.add_argument("--service", choices=SERVICES)
     p.add_argument("--binary", type=Path)
@@ -364,6 +426,9 @@ def main(argv=None):
     p.add_argument("--cap", type=int)
     p.add_argument("--seed", type=int)
     args = p.parse_args(argv)
+    if args.action == "budgets":
+        print(json.dumps(budgets(args.output), sort_keys=True))
+        return
     if args.action == "verify":
         for service in SERVICES:
             print(service, len(verify(args.output / service, service)), "verified decisions")

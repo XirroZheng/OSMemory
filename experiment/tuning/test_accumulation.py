@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -42,6 +44,33 @@ class AccumulationTest(TestCase):
             past.append(table[REF].samples[2])
             with self.assertRaisesRegex(ValueError, "future"):
                 view("memory")
+
+    def test_prefix_selection_uses_only_visible_feedback_and_carries_early_stop(self):
+        feedback = grid("F", {"R21": (95, 5, 0)})["R21"]
+        heldout = grid("C", {"R21": (95, 5, 1)})["R21"]
+        probes = [feedback[i].samples[0] for i in (REF, 0, 1)]
+        heldout[0].samples[0].trial.metrics["batch_p05"] = 1
+        curve = a.budget_curve(probes, heldout)
+        self.assertEqual([r["config"] for r in curve], [REF, 0, 0, 0])
+        self.assertEqual([r["tests"] for r in curve], [1, 2, 3, 3])
+        self.assertEqual([r["success"] for r in curve], [0, 0, 0, 0])
+        self.assertEqual(curve[1]["passing_windows"], curve[1]["windows"] - 1)
+        probes[-1].trial.metrics["p99_ms"] = 0.1
+        changed = a.budget_curve(probes, heldout)
+        self.assertEqual(changed[:2], curve[:2])
+        self.assertEqual(changed[2]["success"], 1)
+        for bad in ([], probes[1:], [probes[0], probes[0]]):
+            with self.assertRaises(ValueError):
+                a.budget_curve(bad, heldout)
+
+    def test_budgets_reject_mixed_model_plans_before_pooling(self):
+        with TemporaryDirectory() as tmp, patch.object(a, "SERVICES", ("redis", "nginx")):
+            for service in a.SERVICES:
+                folder = Path(tmp) / service
+                folder.mkdir()
+                (folder / "plan.json").write_text(json.dumps(dict(schedule=[], model="test", endpoint=service)))
+            with self.assertRaisesRegex(ValueError, "inconsistent model"):
+                a.budgets(Path(tmp))
 
     def test_invalid_or_repeated_labels_never_call_actuator(self):
         seen = []
@@ -108,6 +137,13 @@ class AccumulationTest(TestCase):
             a.main(["score", *argv])
             a.main(["summarize", str(root)])
             self.assertEqual(len(a.verify(folder, "redis")), len(rows))
+            phases = a.budgets(root)
+            self.assertNotIn("reset", phases["early"])
+            self.assertEqual([p["tests"] for p in phases["early"]["handoff"]["prefixes"]], [1, 2, 3, 4])
+            replay = phases["late"]["memory"]
+            self.assertEqual(replay["final_success"], 1)
+            self.assertEqual([p["tests"] for p in replay["prefixes"]], [1, 2, 2, 2])
+            self.assertEqual(replay["prefixes"][1]["delta_vs_current_pp"], [0, 0, 0])
         env = folder / "acceptance" / "environment.json"
         saved = env.read_text()
         env.write_text(json.dumps(json.loads(saved) | {"kernel": "different"}))
